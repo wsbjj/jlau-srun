@@ -1,0 +1,430 @@
+#!/usr/bin/env ucode
+// SPDX-License-Identifier: MIT
+//
+// jlau-srun —— 吉林农业大学校园网（深澜 SRun）自动登录客户端
+// 目标环境：OpenWrt 25.12（apk）、MT7621 / K2P
+//
+// 用法：
+//   jlau-srun login [--json]     登录一次
+//   jlau-srun logout             下线
+//   jlau-srun status [--json]    在线状态 + 外网连通
+//   jlau-srun devices            自助服务在线设备
+//   jlau-srun probe              诊断门户 / challenge / HTTP 后端
+//   jlau-srun daemon             守护（init 脚本调用）
+//   jlau-srun log [n]            看最近日志
+
+'use strict';
+
+import * as fs from 'fs';
+import * as math from 'math';
+
+
+const STATE_FILE = '/var/run/jlau-srun.state';
+
+// 相对导入：/usr/bin/jlau-srun -> /usr/libexec/jlau-srun/*.uc
+// ucode 以「脚本自身所在目录」为基准解析相对路径，所以本地自测也走同一套代码。
+import * as crypto from '../libexec/jlau-srun/crypto.uc';
+import * as http from '../libexec/jlau-srun/http.uc';
+import * as client from '../libexec/jlau-srun/client.uc';
+
+// ---------------------------------------------------------------- 配置
+const DEFAULTS = {
+	enabled: '1',
+	username: '',
+	password: '',
+	portal: 'http://202.198.1.80',
+	ac_id: '4',
+	sso: '',
+	domain: '',
+	interval: '30',
+	retry_delay: '10',
+	max_fail: '5',
+	offline_recheck: '3',
+	probe_url: '',
+	os_name: 'Windows 10',
+	os_name_short: 'Windows',
+	double_stack: '0',
+	log_level: 'info',
+};
+
+const LOG_FILE = '/tmp/jlau-srun.log';
+const LOG_LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
+let log_level = 20;
+
+// ucode 没有 strftime，用 localtime() 自己拼时间戳
+function ts_now() {
+	const t = localtime(time());
+	return sprintf('%04d-%02d-%02dT%02d:%02d:%02d',
+		t.year, t.mon, t.mday, t.hour, t.min, t.sec);
+}
+
+function shq(s) {
+	return "'" + replace('' + s, "'", '') + "'";
+}
+
+// 极简 %s 替换，避免各处 sprintf 的参数类型陷阱
+function fmt_arg(fmt, a) {
+	if (a == null)
+		return fmt;
+	let i = 0;
+	return replace(fmt, /%s/g, () => (type(a) == 'array' ? a[i++] : a));
+}
+
+// 便于测试的极简 UCI 文本解析
+function merge_uci_text(cfg, text) {
+	const lines = split(text, '\n');
+	for (let i = 0; i < length(lines); i++) {
+		const m = match(lines[i], /^[ \t]*option[ \t]+([A-Za-z0-9_]+)[ \t]+'?([^']*)'?[ \t]*$/);
+		if (m) {
+			let v = m[2];
+			v = replace(v, /'[ \t]*$/, '');
+			cfg[m[1]] = trim(v);
+		}
+	}
+	return cfg;
+}
+
+function log_setup(level) {
+	log_level = LOG_LEVELS[level] || 20;
+}
+
+function log_emit(level, msg) {
+	if (LOG_LEVELS[level] < log_level)
+		return;
+
+	const line = sprintf('%s %-5s %s', ts_now(), level, msg);
+
+	const f = fs.open(LOG_FILE, 'a');
+	if (f) {
+		f.write(line + '\n');
+		f.close();
+	}
+
+	if (LOG_LEVELS[level] >= LOG_LEVELS.warn) {
+		const p = fs.popen(`logger -t jlau-srun -p daemon.${level == 'warn' ? 'warning' : level} ${shq(msg)} 2>/dev/null`, 'r');
+		if (p)
+			p.close();
+	}
+
+	if (!getenv('JLAU_SRUN_QUIET') && level != 'debug')
+		warn(sprintf('[%s] %s\n', level, msg));
+}
+
+function log_debug(fmt, a) { log_emit('debug', fmt_arg(fmt, a)); }
+function log_info(fmt, a)  { log_emit('info',  fmt_arg(fmt, a)); }
+function log_warn(fmt, a)  { log_emit('warn',  fmt_arg(fmt, a)); }
+function log_error(fmt, a) { log_emit('error', fmt_arg(fmt, a)); }
+
+function imax(a, b) {
+	return (a > b) ? a : b;
+}
+
+function imin(a, b) {
+	return (a < b) ? a : b;
+}
+
+function load_config(path) {
+	const cfg = {};
+	const k = keys(DEFAULTS);
+	for (let i = 0; i < length(k); i++)
+		cfg[k[i]] = DEFAULTS[k[i]];
+
+	// 自测/调试：JLAU_SRUN_CONF 指向任意配置文件，JLAU_SRUN_TEXT 直接给内容
+	const inline = getenv('JLAU_SRUN_TEXT');
+	if (inline) {
+		return merge_uci_text(cfg, inline);
+	}
+
+	// uci 模块在 OpenWrt 上由 ucode-mod-uci 提供；这里动态加载，
+	// 缺失时退化为只读文本解析（自测环境或极简固件）
+	let sec = {};
+	try {
+		const uci = require('uci');
+		if (uci) {
+			const ctx = uci.cursor();
+			sec = ctx.get_all(path || 'jlau-srun', 'main') || {};
+			ctx.unload();
+		}
+	}
+	catch (e) {
+		const txt = fs.readfile('/etc/config/jlau-srun');
+		if (txt)
+			return merge_uci_text(cfg, txt);
+	}
+
+	const sk = keys(sec);
+	for (let i = 0; i < length(sk); i++) {
+		if (type(sec[sk[i]]) == 'string')
+			cfg[sk[i]] = sec[sk[i]];
+	}
+
+	return cfg;
+}
+
+function login_name(cfg) {
+	const user = cfg.username || '';
+	const domain = cfg.domain || '';
+	if (domain != '' && index(user, '@') < 0)
+		return user + '@' + domain;
+	return user;
+}
+
+// ---------------------------------------------------------------- 状态
+function state_write(o) {
+	fs.writefile(STATE_FILE, sprintf('%J\n', o));
+}
+
+function state_read() {
+	if (!fs.access(STATE_FILE))
+		return null;
+	const s = fs.readfile(STATE_FILE);
+	return json(s);
+}
+
+// ---------------------------------------------------------------- 子命令
+function cmd_login(cfg, args) {
+	const c = client.create(cfg);
+	const user = login_name(cfg);
+	const res = c.login(user, cfg.password);
+
+	if (res.ok) {
+		log_info(sprintf('登录成功 ip=%s msg=%s', res.ip || '-', res.msg || ''));
+		state_write({ ok: true, ip: res.ip, at: time(), msg: res.msg });
+	}
+	else {
+		log_warn(sprintf('登录失败 ip=%s err=%s msg=%s', res.ip || '-', res.err, res.msg));
+		state_write({ ok: false, ip: res.ip, at: time(), msg: res.msg, err: res.err });
+	}
+
+	if (args.json)
+		printf('%J\n', res);
+	else
+		printf('%s %s\n', res.ok ? 'OK' : 'FAIL', res.msg || '');
+
+	return res.ok ? 0 : 1;
+}
+
+function cmd_logout(cfg, args) {
+	const c = client.create(cfg);
+	const res = c.logout(login_name(cfg));
+	printf('%s %s\n', res.ok ? 'OK' : 'FAIL', res.msg || '');
+	return res.ok ? 0 : 1;
+}
+
+function cmd_status(cfg, args) {
+	const c = client.create(cfg);
+	const info = c.rad_user_info();
+	const online = (info.error == 'ok');
+	const net = client.internet_ok(4, cfg.probe_url);
+
+	const out = {
+		online: online,
+		internet: net,
+		user: online ? (info.user_name || '') : '',
+		ip: online ? (info.online_ip || '') : '',
+		product: online ? (info.products_name || '') : '',
+		seconds: online ? int(info.sum_seconds || 0) : 0,
+		bytes_in: online ? int(info.bytes_in || 0) : 0,
+		bytes_out: online ? int(info.bytes_out || 0) : 0,
+		balance: online ? (info.user_balance || 0) : 0,
+	};
+
+	if (args.json) {
+		printf('%J\n', out);
+	}
+	else {
+		printf('在线      : %s\n', online ? '是' : '否');
+		printf('外网      : %s\n', net ? '通' : '不通');
+		if (online) {
+			printf('账号      : %s\n', out.user);
+			printf('IP        : %s\n', out.ip);
+			printf('套餐      : %s\n', out.product);
+			printf('本次流量  : ↓%d ↑%d\n', out.bytes_in, out.bytes_out);
+		}
+	}
+
+	return net ? 0 : 1;
+}
+
+function cmd_devices(cfg, args) {
+	const c = client.create(cfg);
+	const res = c.devices(login_name(cfg), cfg.password);
+	if (!res.ok) {
+		printf('FAIL %s\n', res.err);
+		return 1;
+	}
+
+	for (let i = 0; i < length(res.rows); i++) {
+		const r = res.rows[i];
+		printf('%-12s %-16s %-18s %s\n', r.user, r.ip, r.mac, r.since);
+	}
+	return 0;
+}
+
+function cmd_probe(cfg, args) {
+	const c = client.create(cfg);
+	printf('门户       : %s  ac_id=%s\n', c.portal, c.ac_id);
+	printf('自助服务   : %s\n', c.sso);
+	printf('HTTP 后端  : %s\n', http.detect_backend());
+
+	const ch = c.get_challenge(login_name(cfg));
+	if (ch.ok) {
+		printf('服务端IP   : %s\n', ch.client_ip);
+		printf('challenge  : %s...\n', substr(ch.challenge, 0, 16));
+		printf('srun_ver   : %s\n', ch.srun_ver);
+	}
+	else {
+		printf('challenge  : 失败 %s\n', ch.err);
+	}
+
+	printf('外网       : %s\n', client.internet_ok(4, cfg.probe_url) ? '通' : '不通');
+
+	// 顺带打印一次加密自检，便于现场快速定位
+	printf('加密自检   : md5(abc)=%s\n', crypto.md5('abc'));
+	return 0;
+}
+
+function cmd_log(args) {
+	if (!fs.access(LOG_FILE)) {
+		printf('暂无日志\n');
+		return 0;
+	}
+
+	const n = int(args.n || 50);
+	const lines = split(fs.readfile(LOG_FILE), '\n');
+	const start = imax(0, length(lines) - n - 1);
+	for (let i = start; i < length(lines); i++)
+		if (lines[i] != '')
+			printf('%s\n', lines[i]);
+	return 0;
+}
+
+function cmd_daemon(cfg, args) {
+	const interval = imax(5, int(cfg.interval || 30));
+	const retry_delay = imax(3, int(cfg.retry_delay || 10));
+	const max_fail = imax(1, int(cfg.max_fail || 5));
+	const offline_recheck = imax(1, int(cfg.offline_recheck || 3));
+
+	log_setup(cfg.log_level || 'info');
+
+	const c = client.create(cfg);
+	const user = login_name(cfg);
+
+	log_info(sprintf('守护启动 user=%s portal=%s ac_id=%s interval=%ds backend=%s',
+		user, c.portal, c.ac_id, interval, http.detect_backend()));
+
+	let fails = 0, misses = 0;
+
+	// 单次循环，用 procd 的 respawn 兜底；收到 SIGTERM 后自然退出
+	while (true) {
+		const net = client.internet_ok(4, cfg.probe_url);
+
+		if (net) {
+			fails = 0;
+			misses = 0;
+			log_debug('网络正常');
+		}
+		else {
+			misses++;
+
+			if (misses < offline_recheck) {
+				log_debug(sprintf('疑似断网（%d/%d），稍后再试', misses, offline_recheck));
+			}
+			else {
+				// 先看 AAA 会话表：会话还在就不重复认证，
+				// 避免撞「在线设备数超限」和密码错误次数限制
+				const st = c.is_online();
+
+				if (st.online) {
+					log_debug(sprintf('外网不通但会话仍在线 ip=%s，跳过重复登录',
+						st.info.online_ip || '-'));
+					misses = 0;
+				}
+				else {
+					const res = c.login(user, cfg.password);
+
+					if (res.ok) {
+						log_info(sprintf('断网重连成功 ip=%s msg=%s', res.ip || '-', res.msg || ''));
+						state_write({ ok: true, ip: res.ip, at: time(), msg: res.msg });
+						fails = 0;
+						misses = 0;
+					}
+					else {
+						fails++;
+						log_warn(sprintf('第 %d 次重连失败 err=%s msg=%s',
+							fails, res.err, res.msg));
+						state_write({ ok: false, ip: res.ip, at: time(),
+						              msg: res.msg, err: res.err });
+					}
+				}
+			}
+		}
+
+		let sleep_s = interval;
+		if (fails >= max_fail)
+			sleep_s = imin(300, retry_delay * fails);
+
+		// 分片 sleep，便于及时响应停止
+		for (let i = 0; i < sleep_s; i++)
+			system('sleep 1');
+	}
+
+	return 0;
+}
+
+// ---------------------------------------------------------------- 入口
+function main(argv) {
+	// ucode 的 ARGV 不含脚本名：ARGV[0] 就是第一个参数
+	const cmd = argv[0] || 'status';
+	const args = { json: false };
+
+	for (let i = 1; i < length(argv); i++) {
+		if (argv[i] == '--json')
+			args.json = true;
+		else if (match(argv[i], /^[0-9]+$/))
+			args.n = int(argv[i]);
+	}
+
+	let cfg;
+	try {
+		cfg = load_config(getenv('JLAU_SRUN_CONF'));
+	}
+	catch (e) {
+		warn(sprintf('读取配置失败: %s\n', e));
+		cfg = load_config(null);
+	}
+
+	log_setup(cfg.log_level || 'info');
+
+	if (cmd == 'login')
+		return cmd_login(cfg, args);
+	else if (cmd == 'logout')
+		return cmd_logout(cfg, args);
+	else if (cmd == 'status')
+		return cmd_status(cfg, args);
+	else if (cmd == 'devices')
+		return cmd_devices(cfg, args);
+	else if (cmd == 'probe')
+		return cmd_probe(cfg, args);
+	else if (cmd == 'daemon')
+		return cmd_daemon(cfg, args);
+	else if (cmd == 'log')
+		return cmd_log(args);
+	else if (cmd == 'help' || cmd == '-h' || cmd == '--help') {
+		printf(`用法: jlau-srun <命令> [--json]
+  login     登录一次
+  logout    下线
+  status    在线状态与外网连通
+  daemon    守护模式（断网自动重连）
+  devices   自助服务在线设备
+  probe     诊断门户连通与 challenge
+  log [n]   最近日志
+`);
+		return 0;
+	}
+
+	printf('未知命令: %s\n', cmd);
+	return 2;
+}
+
+exit(main(ARGV));

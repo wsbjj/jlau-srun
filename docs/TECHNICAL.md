@@ -575,6 +575,17 @@ jlau-srun/
 │   ├── pc.html
 │   └── portal.html
 │
+├── openwrt-plugin/        # OpenWrt 插件（Lua + CBI，22.03/23.05，ipk）
+│   ├── files/            # 打包进 ipk 的 rootfs 内容
+│   ├── scripts/          # build-ipk.sh / install-to-router.sh
+│   └── tools/            # 假门户 + 加密对拍
+│
+├── openwrt-25/            # OpenWrt 25.12 插件（ucode + LuCI JS，apk）
+│   ├── root/             # 打包进 apk 的 rootfs 内容
+│   ├── htdocs/           # LuCI 页面（JS）
+│   ├── scripts/          # build-apk.sh / install-to-router.sh
+│   └── tools/            # 假门户 + 加密对拍
+│
 ├── docs/                  # 文档
 │   ├── images/           # 截图
 │   └── TECHNICAL.md      # 本技术文档

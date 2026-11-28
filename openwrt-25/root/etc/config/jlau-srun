@@ -1,0 +1,26 @@
+config jlau-srun 'main'
+	option enabled '1'
+	# 学号
+	option username ''
+	# 密码（明文存于 /etc/config/jlau-srun，权限 600）
+	option password ''
+	# 门户与接入点
+	option portal 'http://202.198.1.80'
+	option ac_id '4'
+	# 自助服务地址，留空按门户主机 :8800 推导
+	option sso ''
+	# 账号域后缀，留空不加
+	option domain ''
+	# 守护参数（秒）
+	option interval '30'
+	option retry_delay '10'
+	option max_fail '5'
+	option offline_recheck '3'
+	# 自定义连通性探测地址，留空用内置 204 探测点
+	option probe_url ''
+	# 上报给 AC 的客户端标识
+	option os_name 'Windows 10'
+	option os_name_short 'Windows'
+	option double_stack '0'
+	# debug / info / warn / error
+	option log_level 'info'

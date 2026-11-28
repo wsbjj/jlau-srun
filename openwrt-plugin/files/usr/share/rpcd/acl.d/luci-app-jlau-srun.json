@@ -1,0 +1,19 @@
+{
+	"luci-app-jlau-srun": {
+		"description": "Grant access to 校园网自动登录 configuration",
+		"read": {
+			"uci": [ "jlau-srun" ],
+			"file": {
+				"/usr/bin/jlau-srun": [ "exec" ],
+				"/tmp/jlau-srun.log": [ "read" ],
+				"/var/run/jlau-srun.state": [ "read" ]
+			}
+		},
+		"write": {
+			"uci": [ "jlau-srun" ],
+			"file": {
+				"/usr/bin/jlau-srun": [ "exec" ]
+			}
+		}
+	}
+}

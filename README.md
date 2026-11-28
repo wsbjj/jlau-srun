@@ -3,11 +3,12 @@
 > [!IMPORTANT]
 > **免责声明**  
 > 本项目仅供学习交流使用，请勿用于商业用途。使用本工具产生的一切后果由使用者自行承担。  
-> 请遵守学校相关网络使用规定，合理使用校园网络资源。
+> 请遵守学校相关网络使用规定，合理使用校园网络资源。  
+> OpenWrt 插件以 root 身份常驻，密码明文存放在 `/etc/config/jlau-srun`（权限 600）；刷机、装包、改固件的风险由使用者自担，建议先备份原厂固件。
 
 <p align="center">
   <strong>开箱即用的校园网自动登录工具</strong><br>
-  零依赖 Python 客户端 + 原生托盘应用
+  零依赖 Python 客户端 + 原生托盘应用 + OpenWrt 路由插件
 </p>
 
 <p align="center">
@@ -27,6 +28,7 @@
 - 🖥️ **原生托盘** - Rust 编写的系统托盘应用
 - 📱 **在线设备** - 自助服务「在线信息」免验证码登录，列出每台设备的上线时间 / MAC / IP
 - ⚡ **开机自启** - 支持系统服务自动启动
+- 🛰️ **路由插件** - OpenWrt 22.03/23.05（Lua）与 25.12（ucode）LuCI 插件，把登录交给常开的路由器
 
 ---
 
@@ -40,7 +42,8 @@
 | **Windows** (x64) | `JLAU校园网-1.0.5-windows-x64.exe` | 直接运行 |
 | **Linux** (x64) | `JLAU校园网-1.0.5-linux-x64.tar.gz` | 解压后运行 |
 
-> 💡 所有版本都包含托盘应用。如果只需要 Python 脚本，可以直接下载本仓库的 `srun_login.py` 文件。
+> 💡 所有版本都包含托盘应用。如果只需要 Python 脚本，可以直接下载本仓库的 `srun_login.py` 文件。  
+> 🛰️ OpenWrt 插件不打进 Release，用仓库里的脚本在本地打包 `ipk` / `apk`，见[「路由器插件（OpenWrt）」](#-路由器插件openwrt)。
 
 ---
 
@@ -296,6 +299,73 @@ sudo systemctl status jlau-srun
 
 ---
 
+## 📡 路由器插件（OpenWrt）
+
+路由器 7×24 常开，把登录交给它最省事：宿舍里手机、平板、电脑连上 WiFi 就通，不用再挨个点认证页。仓库里有两份实现，按固件版本挑：
+
+| 固件 | 目录 | 运行时 | 包格式 | 说明 |
+|------|------|--------|--------|------|
+| OpenWrt 22.03 / 23.05（LuCI Master） | [`openwrt-plugin/`](openwrt-plugin/README.md) | Lua 5.1 | `.ipk`（opkg） | 纯 Lua，不依赖 `luasocket` / `openssl` / `curl` |
+| OpenWrt 25.12 | [`openwrt-25/`](openwrt-25/README.md) | ucode | `.apk`（apk v3） | LuCI 已转 ucode + JS，整份重写 |
+
+两份都在 Phicomm K2P（MediaTek MT7621）上跑过：单次登录 < 50 ms，Lua 版常驻内存约 1.5 MB。断网自动重连，**重连前先查 AAA 会话表**，会话还在就跳过认证，避免撞「在线设备数超限」和密码错误次数限制。
+
+### 打包 + 安装（22.03 / 23.05，ipk）
+
+```bash
+cd openwrt-plugin
+./scripts/build-ipk.sh 1.0.0                            # 产物 dist/luci-app-jlau-srun_1.0.0_all.ipk
+./scripts/install-to-router.sh root@192.168.1.1 1.0.0   # scp + opkg install
+```
+
+### 打包 + 安装（25.12，apk）
+
+```bash
+cd openwrt-25
+./scripts/build-apk.sh 1.0.0                            # 产物 dist/luci-app-jlau-srun_1.0.0-r1_noarch.apk
+./scripts/install-to-router.sh root@192.168.1.1 1.0.0
+```
+
+> 25.12 换成了 apk，**没有 `opkg`**；自建包没签名，安装要带 `--allow-untrusted`。
+
+也可以当普通 OpenWrt 包编译：
+
+```bash
+cp -r openwrt-plugin <openwrt>/package/jlau-srun     # 25.12 用 openwrt-25
+cd <openwrt> && make menuconfig                      # LuCI → Applications → luci-app-jlau-srun
+make package/luci-app-jlau-srun/compile V=s
+```
+
+### 配置
+
+装完打开 LuCI：**服务 → 校园网自动登录**，填学号 + 密码保存，守护进程自动重启。也可以直接改 `/etc/config/jlau-srun`（权限 600，只有 root 可读）：
+
+```
+config jlau-srun 'main'
+	option enabled '1'
+	option username '2021001234'
+	option password '你的密码'
+	option portal 'http://202.198.1.80'
+	option ac_id '4'
+	option interval '30'
+```
+
+### 命令行
+
+```bash
+jlau-srun login           # 登录一次
+jlau-srun status          # 在线状态 + 外网连通（加 --json 给脚本用）
+jlau-srun logout          # 下线
+jlau-srun devices         # 自助服务 :8800 的在线设备表
+jlau-srun probe           # 诊断：门户 / challenge / HTTP 后端
+jlau-srun log 50          # 最近日志
+/etc/init.d/jlau-srun restart
+```
+
+实现取舍（Lua 5.1 没有位运算怎么写 XXTEA、ucode 的 POSIX ERE 坑）与自测流程见两个子目录的 README。
+
+---
+
 ## 🐛 常见问题
 
 ### 1. 托盘显示「未配置账号，见 config.json」
@@ -374,6 +444,33 @@ rm -rf ~/.config/jlau-srun
 rm -rf ~/jlau-srun-menubar ~/.config/jlau-srun
 ```
 
+**OpenWrt**:
+```bash
+opkg remove luci-app-jlau-srun      # 25.12 用 apk del luci-app-jlau-srun
+rm -f /etc/config/jlau-srun /tmp/jlau-srun.log
+```
+
+### 8. OpenWrt 装完 LuCI 里找不到「校园网自动登录」
+
+- 清一次 LuCI 缓存，重启 rpcd / uhttpd：
+  ```bash
+  rm -rf /tmp/luci-* && /etc/init.d/rpcd restart && /etc/init.d/uhttpd restart
+  ```
+- 确认 `luci-base` 在位；25.12 还要有 `ucode ucode-mod-fs ucode-mod-math ucode-mod-uci ucode-mod-log`
+- 看包到底装上没有：`opkg list-installed | grep jlau`，25.12 用 `apk info -e luci-app-jlau-srun`
+
+### 9. OpenWrt 安装报 `UNTRUSTED signature`
+
+自建包没签名，加 `--allow-untrusted`：
+
+```bash
+apk add --allow-untrusted /tmp/luci-app-jlau-srun_1.0.0-r1_noarch.apk
+```
+
+### 10. 路由器上反复登录，把手机挤下线？
+
+守护进程默认先查 `rad_user_info`，会话还在就不重复认证，正常不会挤人。设备数配额是学校侧限制，检测机制与思路见 [设备数限制-检测机制](docs/设备数限制-检测机制.md)。
+
 ---
 
 ## 📚 技术文档
@@ -400,6 +497,10 @@ python3 srun_login.py
 # Rust 托盘应用
 cd menubar
 cargo build --release
+
+# OpenWrt 插件自测（本机需要有 lua 5.1 / ucode）
+./openwrt-plugin/tests/run_all.sh /usr/bin/lua
+./openwrt-25/tests/run_all.sh /usr/bin/ucode
 ```
 
 ---

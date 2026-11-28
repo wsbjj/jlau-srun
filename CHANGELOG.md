@@ -1,3 +1,15 @@
+## 未发布
+
+### 新增
+
+- **OpenWrt 插件**：新增 `openwrt-plugin/`（Lua + CBI，适配 OpenWrt 22.03/23.05，产出 `ipk`）与 `openwrt-25/`（ucode + LuCI JS，适配 OpenWrt 25.12，产出 `apk`）
+  - LuCI 页「服务 → 校园网自动登录」，填学号密码即用；procd 守护，断网自动重连
+  - 重连前先查 AAA 会话表（`rad_user_info`），会话还在就跳过认证，避免挤占「在线设备数」配额和撞密码错误次数限制
+  - 无位运算/无 openssl 的裸机上自实现 MD5 / SHA1 / HMAC-MD5 / XXTEA / 换表 base64
+  - 自测：加密原语与根目录 `srun_login.py` 逐字节对拍 + 按协议真校验的假门户跑通 login → status → devices → logout
+
+---
+
 ## v1.0.5 (2026-11-20)
 
 ### 修复

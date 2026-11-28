@@ -1,0 +1,14 @@
+{
+	"admin/services/jlau-srun": {
+		"title": "校园网自动登录",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "jlau-srun/main"
+		},
+		"depends": {
+			"acl": [ "luci-app-jlau-srun" ],
+			"uci": { "jlau-srun": true }
+		}
+	}
+}

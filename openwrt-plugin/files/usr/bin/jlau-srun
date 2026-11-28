@@ -1,0 +1,251 @@
+#!/usr/bin/lua
+--[[
+  jlau-srun —— 吉林农业大学校园网（深澜 SRun）OpenWrt 自动登录客户端
+
+  用法：
+    jlau-srun login              登录一次
+    jlau-srun logout             下线
+    jlau-srun status             打印在线状态（JSON 或人读）
+    jlau-srun daemon             守护：断网自动重连（init 脚本调用）
+    jlau-srun devices            自助服务在线设备
+    jlau-srun probe              诊断：门户 / 本机 IP / challenge
+]]
+
+local BASE = "/usr/lib/lua"
+package.path = BASE .. "/?.lua;" .. package.path
+
+local ok_core, core = pcall(require, "jlau-srun.core")
+if not ok_core then
+  -- 兼容被当作脚本直接运行/测试时的相对路径
+  package.path = "./files/usr/lib/lua/?.lua;" .. package.path
+  core = require("jlau-srun.core")
+end
+
+local config = require("jlau-srun.config")
+local client_mod = require("jlau-srun.client")
+local log = require("jlau-srun.log")
+local json = require("jlau-srun.json")
+
+local STATE_FILE = "/var/run/jlau-srun.state"
+
+-- ---------------------------------------------------------------- 状态文件
+local function state_write(t)
+  local f = io.open(STATE_FILE, "w")
+  if not f then return end
+  f:write(json.encode(t))
+  f:close()
+end
+
+local function state_read()
+  local f = io.open(STATE_FILE, "r")
+  if not f then return nil end
+  local s = f:read("*a")
+  f:close()
+  return json.decode_safe(s)
+end
+
+-- ---------------------------------------------------------------- 子命令
+local function cmd_login(cfg, args)
+  local cli = client_mod.new(cfg)
+  local user = config.login_name(cfg)
+  local res = cli:login(user, cfg.password)
+  if res.ok then
+    log.info("登录成功 ip=%s msg=%s", res.ip or "-", res.message or "")
+    state_write({ ok = true, ip = res.ip, at = os.time(), message = res.message })
+  else
+    log.warn("登录失败 ip=%s error=%s msg=%s", res.ip or "-", res.error, res.message)
+    state_write({ ok = false, ip = res.ip, at = os.time(), message = res.message, error = res.error })
+  end
+  if args.json then
+    print(json.encode(res))
+  else
+    print((res.ok and "OK " or "FAIL ") .. tostring(res.message or ""))
+  end
+  return res.ok and 0 or 1
+end
+
+local function cmd_logout(cfg, args)
+  local cli = client_mod.new(cfg)
+  local res = cli:logout(config.login_name(cfg))
+  print((res.ok and "OK " or "FAIL ") .. tostring(res.message or ""))
+  return res.ok and 0 or 1
+end
+
+local function cmd_status(cfg, args)
+  local cli = client_mod.new(cfg)
+  local info = cli:rad_user_info()
+  local online = info.error == "ok"
+  local net = client_mod.internet_ok(4, cfg.probe_url)
+  if args.json then
+    print(json.encode({
+      online = online, internet = net, user = info.user_name or "",
+      ip = info.online_ip or "", product = info.products_name or "",
+      seconds = tonumber(info.sum_seconds) or 0,
+      bytes_in = tonumber(info.bytes_in) or 0, bytes_out = tonumber(info.bytes_out) or 0,
+      balance = info.user_balance or 0,
+    }))
+  else
+    print("在线      : " .. (online and "是" or "否"))
+    print("外网      : " .. (net and "通" or "不通"))
+    if online then
+      print("账号      : " .. tostring(info.user_name))
+      print("IP        : " .. tostring(info.online_ip))
+      print("套餐      : " .. tostring(info.products_name))
+      print("本次流量  : ↓" .. tostring(info.bytes_in) .. " ↑" .. tostring(info.bytes_out))
+    end
+  end
+  return net and 0 or 1
+end
+
+local function cmd_devices(cfg, args)
+  local cli = client_mod.new(cfg)
+  local rows, err = cli:devices(config.login_name(cfg), cfg.password)
+  if not rows then
+    print("FAIL " .. tostring(err))
+    return 1
+  end
+  for _, r in ipairs(rows) do
+    print(string.format("%-12s %-16s %-18s %s", r.user, r.ip, r.mac, r.since))
+  end
+  return 0
+end
+
+local function cmd_probe(cfg, args)
+  local cli = client_mod.new(cfg)
+  print("门户       : " .. cli.portal .. "  ac_id=" .. cli.ac_id)
+  print("自助服务   : " .. cli.sso)
+  print("HTTP 后端  : " .. tostring(require("jlau-srun.http").detect_backend()))
+  local ch, err = cli:get_challenge(config.login_name(cfg))
+  if ch then
+    print("服务端IP   : " .. tostring(ch.client_ip))
+    print("challenge  : " .. tostring(ch.challenge):sub(1, 16) .. "...")
+    print("srun_ver   : " .. tostring(ch.srun_ver))
+  else
+    print("challenge  : 失败 " .. tostring(err))
+  end
+  print("外网       : " .. (client_mod.internet_ok(4, cfg.probe_url) and "通" or "不通"))
+  return 0
+end
+
+local function cmd_daemon(cfg, args)
+  local interval = math.max(5, tonumber(cfg.interval) or 30)
+  local retry_delay = math.max(3, tonumber(cfg.retry_delay) or 10)
+  local max_fail = math.max(1, tonumber(cfg.max_fail) or 5)
+  local offline_recheck = math.max(1, tonumber(cfg.offline_recheck) or 3)
+
+  local cli = client_mod.new(cfg)
+  local user = config.login_name(cfg)
+
+  log.setup(cfg.log_level or "info")
+  log.info("守护启动 user=%s portal=%s ac_id=%s interval=%ds backend=%s",
+    user, cli.portal, cli.ac_id, interval, tostring(require("jlau-srun.http").detect_backend()))
+
+  local fails, misses = 0, 0
+  local running = true
+  local function stop()
+    running = false
+    log.info("收到停止信号，退出")
+  end
+  -- 有 SIGTERM 支持时优雅退出（路由器 busybox 一般有 signal 库）
+  pcall(function()
+    local signal = require("posix.signal")
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+  end)
+
+  while running do
+    local net = client_mod.internet_ok(4, cfg.probe_url)
+
+    if net then
+      fails, misses = 0, 0
+      log.debug("网络正常")
+    else
+      misses = misses + 1
+      if misses < offline_recheck then
+        log.debug("疑似断网（%d/%d），稍后再试", misses, offline_recheck)
+      else
+        -- 先看 AAA 会话表：会话还在就不重复认证（重复登录会撞设备数/密码错误限制）
+        local online, info_now = cli:is_online()
+        if online then
+          log.debug("外网不通但会话仍在线 ip=%s，跳过重复登录", tostring(info_now.online_ip or "-"))
+          misses = 0
+        else
+          local res = cli:login(user, cfg.password)
+          if res.ok then
+            log.info("断网重连成功 ip=%s msg=%s", res.ip or "-", res.message or "")
+            state_write({ ok = true, ip = res.ip, at = os.time(), message = res.message })
+            fails, misses = 0, 0
+          else
+            fails = fails + 1
+            log.warn("第 %d 次重连失败 error=%s msg=%s", fails,
+              tostring(res.error), tostring(res.message))
+            state_write({ ok = false, ip = res.ip, at = os.time(),
+              message = res.message, error = res.error })
+          end
+        end
+      end
+    end
+
+    local sleep_s = interval
+    if fails >= max_fail then
+      sleep_s = math.min(300, retry_delay * fails)
+    end
+    -- 分片 sleep（busybox 的 sleep 只保证整数秒），便于及时响应停止信号
+    local slept = 0
+    while running and slept < sleep_s do
+      os.execute("sleep 1")
+      slept = slept + 1
+    end
+  end
+
+  return 0
+end
+
+-- ---------------------------------------------------------------- 入口
+local function usage()
+  print([[
+用法: jlau-srun <命令> [--json]
+  login     登录一次
+  logout    下线
+  status    在线状态与外网连通
+  daemon    守护模式（断网自动重连）
+  devices   自助服务在线设备
+  probe     诊断门户连通与 challenge
+]])
+end
+
+local function main(argv)
+  local cmd = argv[1] or "status"
+  local args = { json = false }
+  for i = 2, #argv do
+    if argv[i] == "--json" then args.json = true end
+  end
+
+  local cfg = config.load(os.getenv("JLAU_SRUN_CONF"))
+  log.setup(cfg.log_level or "info")
+
+  if cmd == "help" or cmd == "-h" or cmd == "--help" then
+    usage()
+    return 0
+  elseif cmd == "login" then
+    return cmd_login(cfg, args)
+  elseif cmd == "logout" then
+    return cmd_logout(cfg, args)
+  elseif cmd == "status" then
+    return cmd_status(cfg, args)
+  elseif cmd == "devices" then
+    return cmd_devices(cfg, args)
+  elseif cmd == "probe" then
+    return cmd_probe(cfg, args)
+  elseif cmd == "daemon" then
+    return cmd_daemon(cfg, args)
+  elseif cmd == "log" then
+    for _, line in ipairs(log.tail(tonumber(argv[2]) or 50)) do print(line) end
+    return 0
+  else
+    usage()
+    return 2
+  end
+end
+
+os.exit(main(arg or {}))

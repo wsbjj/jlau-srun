@@ -1,6 +1,6 @@
 # AGENTS.md
 
-吉林农业大学校园网自动登录。Rust 托盘在 `menubar/`。
+吉林农业大学校园网自动登录。Rust 托盘在 `menubar/`；OpenWrt 插件在 `openwrt-plugin/`（Lua + CBI，22.03/23.05）与 `openwrt-25/`（ucode + LuCI JS，25.12）。
 
 ## 触发 GitHub Actions 之前
 

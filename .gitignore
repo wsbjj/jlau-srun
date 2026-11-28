@@ -4,3 +4,8 @@
 .DS_Store
 __pycache__/
 *.pyc
+openwrt-plugin/.build/
+openwrt-plugin/dist/
+openwrt-plugin/tools/__pycache__/
+openwrt-25/.build/
+openwrt-25/dist/
