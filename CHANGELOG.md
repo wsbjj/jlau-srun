@@ -1,7 +1,8 @@
-## 未发布
+## v1.0.6 (2026-12-17)
 
 ### 新增
 
+- **命令行工具 `jlau-srun`**：与托盘共用核心代码的独立 CLI，不启动图形界面。支持 `status`（在线状态 / 外网 / 套餐 / 流量）、`devices`（在线设备）、`login`（立即登录）、`logout`（下线）；结果写 stdout，失败信息写 stderr，退出码 0 成功 / 1 失败 / 2 用法错误
 - **OpenWrt 插件**：新增 `openwrt-plugin/`（Lua + CBI，适配 OpenWrt 22.03/23.05，产出 `ipk`）与 `openwrt-25/`（ucode + LuCI JS，适配 OpenWrt 25.12，产出 `apk`）
   - LuCI 页「服务 → 校园网自动登录」，填学号密码即用；procd 守护，断网自动重连
   - 重连前先查 AAA 会话表（`rad_user_info`），会话还在就跳过认证，避免挤占「在线设备数」配额和撞密码错误次数限制
