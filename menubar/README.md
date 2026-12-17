@@ -121,8 +121,23 @@ jlau-srun-menubar save-password jlau-srun
 
 ## 命令行
 
+独立命令行工具 `jlau-srun`，与托盘共用核心代码，不启动图形界面：
+
+```bash
+jlau-srun status     # 当前在线状态、套餐、时长、流量 + 外网连通
+jlau-srun devices    # 该账号当前在线的设备（IP / MAC / 上线时间 / 流量 / 时长）
+jlau-srun login      # 立即登录
+jlau-srun logout     # 下线
+jlau-srun help       # 帮助（另有 version）
+```
+
+配置查找规则同上，也可用 `JLAU_CONFIG=/path/to/config.json` 指定。结果输出到 stdout，失败信息到 stderr，退出码 0 成功 / 1 失败 / 2 用法错误。`cargo build --release` 后位于 `target/release/jlau-srun`。
+
+`jlau-srun-menubar` 另带调试/工具子命令：
+
 ```bash
 jlau-srun-menubar check                  # 门户/账号/间隔/外网/会话/流量
+jlau-srun-menubar devices                # 在线设备
 jlau-srun-menubar login                  # 立刻登录一次
 jlau-srun-menubar set-interval 45        # 改检测间隔并写盘
 jlau-srun-menubar params                 # 打印 token/hmd5/info/chksum，可与 Python 版对拍
@@ -159,10 +174,13 @@ chksum = SHA1(token+username+token+hmd5+token+ac_id+token+ip+token+200+token+1+t
 
 ```
 src/main.rs       事件循环 / 菜单栏 / 菜单与设置 / CLI
+src/bin/jlau-srun.rs  独立命令行工具（status / devices / login / logout）
+src/lib.rs        核心库入口，供上面两个二进制共用
 src/monitor.rs    后台线程：检测 + 自动登录 + 命令处理
 src/srun.rs       深澜接口（challenge / login / logout / rad_user_info）
 src/crypt.rs      XXTEA / 深澜 base64 / HMAC-MD5 / SHA1（含测试）
 src/config.rs     配置定位、读写、凭据解析
+src/format.rs     人读输出格式（字节换算）
 src/platform.rs   平台差异：主目录 / 打开文件 / 输入框 / 日志 / 凭据
 tools/            「校」字图标渲染（Swift → icns）
 deploy/           make_app.sh / make_dmg.sh / LaunchAgent

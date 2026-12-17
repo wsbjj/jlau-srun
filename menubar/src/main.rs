@@ -6,14 +6,6 @@
 //!
 //! 常驻 macOS 菜单栏（文字「校」），监控外网连通性，断网自动执行深澜 SRun 认证。
 
-mod config;
-mod crypt;
-mod monitor;
-mod platform;
-mod selfservice;
-mod srun;
-mod update;
-
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
@@ -26,10 +18,12 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
-use config::Config;
-use monitor::{Command, Status, Update};
-use selfservice::Device;
-use srun::{internet_ok, OnlineInfo, SrunClient};
+use jlau_srun_menubar::config::{self, Config};
+use jlau_srun_menubar::format::human_bytes;
+use jlau_srun_menubar::monitor::{self, Command, Status, Update};
+use jlau_srun_menubar::selfservice::{self, Device};
+use jlau_srun_menubar::srun::{OnlineInfo, SrunClient, internet_ok};
+use jlau_srun_menubar::{crypt, platform, update};
 
 const BADGE: &str = "校";
 
@@ -587,18 +581,6 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, _e: &ActiveEventLoop, _id: WindowId, _event: WindowEvent) {}
-}
-
-fn human_bytes(n: i64) -> String {
-    let n = n.max(0) as f64;
-    let units = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = n;
-    let mut i = 0;
-    while v >= 1024.0 && i < units.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    format!("{v:.1}{}", units[i])
 }
 
 // ---------------------------------------------------------------------------
