@@ -11,6 +11,7 @@ muda = "0.21.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.11.0"
+socket2 = { version = "0.6.5", features = ["all"] }
 tray-icon = "0.26.1"
 ureq = { version = "3.5.2", default-features = false, features = ["gzip", "rustls"] }
 winit = "0.30.13"
@@ -21,3 +22,6 @@ winit = "0.30.13"
 # 所以必须在主线程自己 init 一次，见 platform::init_gui()。
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

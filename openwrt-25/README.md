@@ -32,7 +32,7 @@ apk add --allow-untrusted /tmp/luci-app-jlau-srun_1.0.0-r1_noarch.apk
 
 > 25.12 用 apk，**没有 `opkg`**。自建包没签名，必须带 `--allow-untrusted`。
 
-依赖：`ucode ucode-mod-fs ucode-mod-math ucode-mod-uci ucode-mod-log luci-base`。K2P 官方镜像自带这些（luci-base 依赖它们）。
+依赖：`ucode ucode-mod-fs ucode-mod-math ucode-mod-uci ucode-mod-log luci-base`，以及 **`curl`**（多网卡按接口绑定用；单网卡仍可走 `uclient-fetch`）。K2P 官方镜像自带前者，`curl` 由插件依赖自动装上。
 
 ### 方式 B：OpenWrt SDK 编译
 
@@ -64,9 +64,9 @@ config jlau-srun 'main'
 ## 三、命令行
 
 ```sh
-jlau-srun login [--json]     # 登录一次
-jlau-srun logout             # 下线
-jlau-srun status [--json]    # 在线状态 + 外网连通
+jlau-srun login [--json]     # 登录一次（自动发现全部网卡；--iface <名称/IP> 只操作一张）
+jlau-srun logout             # 下线（全部网卡）
+jlau-srun status [--json]    # 在线状态 + 外网连通（interfaces 字段给出每张网卡明细）
 jlau-srun devices            # 自助服务 :8800 在线设备
 jlau-srun probe              # 诊断门户 / challenge / HTTP 后端 / 加密自检
 jlau-srun daemon             # 守护（init 脚本调它）
@@ -79,7 +79,7 @@ jlau-srun log [n]            # 最近日志
 |---|---|
 | 加密库 | **不用** `ucode-mod-digest`。它是可选模块，基础镜像不保证有；MD5/SHA1/HMAC-MD5/XXTEA/换表 base64 全部在 `crypto.uc` 手写，只依赖 ucode 核心 + math。 |
 | 位运算 | ucode 是真 64 位整数，`& \| ^ << >>` 原生可用。所有 32 位运算显式 `& 0xFFFFFFFF` 收敛，避免符号扩展。 |
-| HTTP | 默认 `uclient-fetch`（base 自带）；可选 `wget` / `curl`。`JLAU_SRUN_HTTP_BACKEND` 可强制指定。 |
+| HTTP | 默认 `uclient-fetch`（base 自带）；可选 `wget` / `curl`。`JLAU_SRUN_HTTP_BACKEND` 可强制指定。多网卡时自动改用 `curl --interface <设备>` 绑定接口。 |
 | 正则 | ucode 底层是 POSIX ERE：**没有 `\d \s \S`、没有惰性量词 `.*?`**。代码里全部换成 ERE 兼容写法，HTML 表格改成手写扫描器。 |
 | 日志 | `/tmp/jlau-srun.log`（tmpfs，不磨损 flash）+ `logger` 进 syslog。 |
 | 误判断网 | 连续 `offline_recheck` 次探测失败才登录；失败达 `max_fail` 后按 `retry_delay × n` 退避，上限 300 s。 |

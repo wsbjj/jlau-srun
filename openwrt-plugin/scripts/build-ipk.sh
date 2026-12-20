@@ -21,6 +21,7 @@ for f in files/usr/bin/jlau-srun \
 	files/etc/init.d/jlau-srun \
 	files/etc/config/jlau-srun \
 	files/usr/lib/lua/jlau-srun/core.lua \
+	files/usr/lib/lua/jlau-srun/net.lua \
 	files/usr/lib/lua/jlau-srun/http.lua \
 	files/usr/lib/lua/jlau-srun/client.lua \
 	files/usr/lib/lua/jlau-srun/config.lua \
@@ -45,7 +46,7 @@ SIZE="$(du -sk "$BUILD/data" | awk '{print $1}')"
 cat > "$BUILD/control/control" <<EOF
 Package: $PKG_NAME
 Version: $PKG_VERSION
-Depends: libc, lua, luci-base
+Depends: libc, lua, luci-base, curl
 Source: feeds/luci/applications/$PKG_NAME
 SourceName: $PKG_NAME
 License: MIT

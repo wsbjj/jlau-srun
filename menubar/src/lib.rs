@@ -4,6 +4,7 @@ pub mod config;
 pub mod crypt;
 pub mod format;
 pub mod monitor;
+pub mod net;
 pub mod platform;
 pub mod selfservice;
 pub mod srun;

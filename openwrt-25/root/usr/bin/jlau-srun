@@ -26,6 +26,7 @@ const STATE_FILE = '/var/run/jlau-srun.state';
 import * as crypto from '../libexec/jlau-srun/crypto.uc';
 import * as http from '../libexec/jlau-srun/http.uc';
 import * as client from '../libexec/jlau-srun/client.uc';
+import * as net from '../libexec/jlau-srun/net.uc';
 
 // ---------------------------------------------------------------- 配置
 const DEFAULTS = {
@@ -169,6 +170,48 @@ function login_name(cfg) {
 	return user;
 }
 
+// ---------------------------------------------------------------- 多网卡
+function select_targets(cfg, only) {
+	const portal = '' + (cfg.portal || '');
+	if ((net.portal_is_loopback(portal) || substr(portal, 0, 7) != 'http://') && (!only || only == ''))
+		return [{ name: '', ip: '' }];
+
+	let list = net.list();
+	if (only && only != '') {
+		const picked = [];
+		for (let i = 0; i < length(list); i++)
+			if (list[i].name == only || list[i].ip == only)
+				push(picked, list[i]);
+		list = picked;
+	}
+	if (length(list) == 0 && (!only || only == ''))
+		return [{ name: '', ip: '' }];
+	return list;
+}
+
+function client_for(cfg, t) {
+	const c = {};
+	const ks = keys(cfg);
+	for (let i = 0; i < length(ks); i++)
+		c[ks[i]] = cfg[ks[i]];
+
+	if (t && t.name && t.name != '') {
+		c.interface = t.name;
+		c.bind_ip = t.ip;
+	}
+	return client.create(c);
+}
+
+function is_bound(t) {
+	return t && t.name && t.name != '';
+}
+
+function tlabel(t) {
+	if (is_bound(t))
+		return t.name + ' · ' + t.ip;
+	return '默认路由';
+}
+
 // ---------------------------------------------------------------- 状态
 function state_write(o) {
 	fs.writefile(STATE_FILE, sprintf('%J\n', o));
@@ -183,67 +226,138 @@ function state_read() {
 
 // ---------------------------------------------------------------- 子命令
 function cmd_login(cfg, args) {
-	const c = client.create(cfg);
 	const user = login_name(cfg);
-	const res = c.login(user, cfg.password);
+	const targets = select_targets(cfg, args.iface);
+	const multi = length(targets) > 1 || is_bound(targets[0]);
+	const results = [];
+	let all_ok = true;
 
-	if (res.ok) {
-		log_info(sprintf('登录成功 ip=%s msg=%s', res.ip || '-', res.msg || ''));
-		state_write({ ok: true, ip: res.ip, at: time(), msg: res.msg });
+	for (let i = 0; i < length(targets); i++) {
+		const t = targets[i];
+		const c = client_for(cfg, t);
+		const res = c.login(user, cfg.password);
+
+		if (multi) {
+			res.interface = t.name || '';
+			res.local_ip = t.ip || '';
+			if (res.ok)
+				log_info(sprintf('%s 登录成功 ip=%s msg=%s', tlabel(t), res.ip || '-', res.msg || ''));
+			else
+				log_warn(sprintf('%s 登录失败 err=%s msg=%s', tlabel(t), res.err, res.msg));
+		}
+		else if (res.ok) {
+			log_info(sprintf('登录成功 ip=%s msg=%s', res.ip || '-', res.msg || ''));
+		}
+		else {
+			log_warn(sprintf('登录失败 ip=%s err=%s msg=%s', res.ip || '-', res.err, res.msg));
+		}
+
+		all_ok = all_ok && res.ok;
+		push(results, res);
+	}
+
+	if (args.json) {
+		if (length(results) == 1 && !multi)
+			printf('%J\n', results[0]);
+		else
+			printf('%J\n', { results: results });
+	}
+	else if (multi) {
+		for (let i = 0; i < length(results); i++)
+			printf('[%s] %s %s\n', tlabel(targets[i]), results[i].ok ? 'OK' : 'FAIL', results[i].msg || '');
 	}
 	else {
-		log_warn(sprintf('登录失败 ip=%s err=%s msg=%s', res.ip || '-', res.err, res.msg));
-		state_write({ ok: false, ip: res.ip, at: time(), msg: res.msg, err: res.err });
+		printf('%s %s\n', results[0].ok ? 'OK' : 'FAIL', results[0].msg || '');
 	}
-
-	if (args.json)
-		printf('%J\n', res);
-	else
-		printf('%s %s\n', res.ok ? 'OK' : 'FAIL', res.msg || '');
-
-	return res.ok ? 0 : 1;
+	return all_ok ? 0 : 1;
 }
 
 function cmd_logout(cfg, args) {
-	const c = client.create(cfg);
-	const res = c.logout(login_name(cfg));
-	printf('%s %s\n', res.ok ? 'OK' : 'FAIL', res.msg || '');
-	return res.ok ? 0 : 1;
+	const targets = select_targets(cfg, args.iface);
+	const multi = length(targets) > 1 || is_bound(targets[0]);
+	let all_ok = true;
+
+	for (let i = 0; i < length(targets); i++) {
+		const t = targets[i];
+		const c = client_for(cfg, t);
+		const res = c.logout(login_name(cfg));
+		const prefix = multi ? ('[' + tlabel(t) + '] ') : '';
+		printf('%s%s %s\n', prefix, res.ok ? 'OK' : 'FAIL', res.msg || '');
+		all_ok = all_ok && res.ok;
+	}
+	return all_ok ? 0 : 1;
 }
 
 function cmd_status(cfg, args) {
-	const c = client.create(cfg);
-	const info = c.rad_user_info();
-	const online = (info.error == 'ok');
-	const net = client.internet_ok(4, cfg.probe_url);
+	const targets = select_targets(cfg, args.iface);
+	const multi = length(targets) > 1 || is_bound(targets[0]);
+	const items = [];
+	let any_online = false, any_net = false;
 
-	const out = {
-		online: online,
-		internet: net,
-		user: online ? (info.user_name || '') : '',
-		ip: online ? (info.online_ip || '') : '',
-		product: online ? (info.products_name || '') : '',
-		seconds: online ? int(info.sum_seconds || 0) : 0,
-		bytes_in: online ? int(info.bytes_in || 0) : 0,
-		bytes_out: online ? int(info.bytes_out || 0) : 0,
-		balance: online ? (info.user_balance || 0) : 0,
-	};
+	for (let i = 0; i < length(targets); i++) {
+		const t = targets[i];
+		const c = client_for(cfg, t);
+		const info = c.rad_user_info();
+		const online = (info.error == 'ok');
+		const net_ok = client.internet_ok(4, cfg.probe_url, t.name);
+		any_online = any_online || online;
+		any_net = any_net || net_ok;
 
-	if (args.json) {
-		printf('%J\n', out);
-	}
-	else {
-		printf('在线      : %s\n', online ? '是' : '否');
-		printf('外网      : %s\n', net ? '通' : '不通');
-		if (online) {
-			printf('账号      : %s\n', out.user);
-			printf('IP        : %s\n', out.ip);
-			printf('套餐      : %s\n', out.product);
-			printf('本次流量  : ↓%d ↑%d\n', out.bytes_in, out.bytes_out);
+		const item = {
+			online: online,
+			internet: net_ok,
+			user: online ? (info.user_name || '') : '',
+			ip: online ? (info.online_ip || '') : '',
+			product: online ? (info.products_name || '') : '',
+			seconds: online ? int(info.sum_seconds || 0) : 0,
+			bytes_in: online ? int(info.bytes_in || 0) : 0,
+			bytes_out: online ? int(info.bytes_out || 0) : 0,
+			balance: online ? (info.user_balance || 0) : 0,
+		};
+		item['interface'] = t.name || '';
+		item['local_ip'] = t.ip || '';
+		push(items, item);
+
+		if (!args.json) {
+			if (multi)
+				printf('== %s ==\n', tlabel(t));
+			printf('在线      : %s\n', online ? '是' : '否');
+			printf('外网      : %s\n', net_ok ? '通' : '不通');
+			if (online) {
+				printf('账号      : %s\n', info.user_name || '');
+				printf('IP        : %s\n', info.online_ip || '');
+				printf('套餐      : %s\n', info.products_name || '');
+				printf('本次流量  : ↓%d ↑%d\n', int(info.bytes_in || 0), int(info.bytes_out || 0));
+			}
 		}
 	}
 
-	return net ? 0 : 1;
+	if (args.json) {
+		let online_item = items[0] || {};
+		let net_item = items[0] || {};
+		for (let i = 0; i < length(items); i++) {
+			if (items[i].online && !online_item.online)
+				online_item = items[i];
+			if (items[i].internet && !net_item.internet)
+				net_item = items[i];
+		}
+
+		const out = {
+			online: any_online,
+			internet: any_net,
+			user: online_item.user || '',
+			ip: online_item.ip || '',
+			product: online_item.product || '',
+			seconds: online_item.seconds || 0,
+			bytes_in: online_item.bytes_in || 0,
+			bytes_out: online_item.bytes_out || 0,
+			balance: online_item.balance || 0,
+			interfaces: items,
+		};
+		printf('%J\n', out);
+	}
+
+	return any_net ? 0 : 1;
 }
 
 function cmd_devices(cfg, args) {
@@ -262,22 +376,42 @@ function cmd_devices(cfg, args) {
 }
 
 function cmd_probe(cfg, args) {
-	const c = client.create(cfg);
-	printf('门户       : %s  ac_id=%s\n', c.portal, c.ac_id);
-	printf('自助服务   : %s\n', c.sso);
+	const targets = select_targets(cfg, args.iface);
+	const multi = length(targets) > 1 || is_bound(targets[0]);
+	const base = client_for(cfg, { name: '', ip: '' });
+	printf('门户       : %s  ac_id=%s\n', base.portal, base.ac_id);
+	printf('自助服务   : %s\n', base.sso);
 	printf('HTTP 后端  : %s\n', http.detect_backend());
 
-	const ch = c.get_challenge(login_name(cfg));
-	if (ch.ok) {
-		printf('服务端IP   : %s\n', ch.client_ip);
-		printf('challenge  : %s...\n', substr(ch.challenge, 0, 16));
-		printf('srun_ver   : %s\n', ch.srun_ver);
+	const found = net.list();
+	if (length(found) > 0) {
+		let names_text = '';
+		for (let i = 0; i < length(found); i++) {
+			if (i > 0)
+				names_text += '  ';
+			names_text += found[i].name + '=' + found[i].ip;
+		}
+		printf('网卡列表   : %s\n', names_text);
 	}
 	else {
-		printf('challenge  : 失败 %s\n', ch.err);
+		printf('网卡列表   : （未发现，使用默认路由）\n');
 	}
 
-	printf('外网       : %s\n', client.internet_ok(4, cfg.probe_url) ? '通' : '不通');
+	for (let i = 0; i < length(targets); i++) {
+		const t = targets[i];
+		const c = client_for(cfg, t);
+		const prefix = multi ? ('[' + tlabel(t) + '] ') : '';
+		const ch = c.get_challenge(login_name(cfg));
+		if (ch.ok) {
+			printf('%s服务端IP   : %s\n', prefix, ch.client_ip);
+			printf('%schallenge  : %s...\n', prefix, substr(ch.challenge, 0, 16));
+			printf('%ssrun_ver   : %s\n', prefix, ch.srun_ver);
+		}
+		else {
+			printf('%schallenge  : 失败 %s\n', prefix, ch.err);
+		}
+		printf('%s外网       : %s\n', prefix, client.internet_ok(4, cfg.probe_url, t.name) ? '通' : '不通');
+	}
 
 	// 顺带打印一次加密自检，便于现场快速定位
 	printf('加密自检   : md5(abc)=%s\n', crypto.md5('abc'));
@@ -307,62 +441,80 @@ function cmd_daemon(cfg, args) {
 
 	log_setup(cfg.log_level || 'info');
 
-	const c = client.create(cfg);
 	const user = login_name(cfg);
+	const base = client_for(cfg, { name: '', ip: '' });
 
 	log_info(sprintf('守护启动 user=%s portal=%s ac_id=%s interval=%ds backend=%s',
-		user, c.portal, c.ac_id, interval, http.detect_backend()));
+		user, base.portal, base.ac_id, interval, http.detect_backend()));
 
-	let fails = 0, misses = 0;
+	const states = {};
 
 	// 单次循环，用 procd 的 respawn 兜底；收到 SIGTERM 后自然退出
 	while (true) {
-		const net = client.internet_ok(4, cfg.probe_url);
+		const targets = select_targets(cfg, null);
 
-		if (net) {
-			fails = 0;
-			misses = 0;
-			log_debug('网络正常');
-		}
-		else {
-			misses++;
+		for (let i = 0; i < length(targets); i++) {
+			const t = targets[i];
+			const key = is_bound(t) ? (t.name + '|' + t.ip) : 'default';
+			if (!states[key])
+				states[key] = { fails: 0, misses: 0 };
+			const st = states[key];
+			const prefix = is_bound(t) ? ('[' + tlabel(t) + '] ') : '';
+			const c = client_for(cfg, t);
+			const net_ok = client.internet_ok(4, cfg.probe_url, t.name);
 
-			if (misses < offline_recheck) {
-				log_debug(sprintf('疑似断网（%d/%d），稍后再试', misses, offline_recheck));
+			if (net_ok) {
+				st.fails = 0;
+				st.misses = 0;
+				log_debug(prefix + '网络正常');
 			}
 			else {
-				// 先看 AAA 会话表：会话还在就不重复认证，
-				// 避免撞「在线设备数超限」和密码错误次数限制
-				const st = c.is_online();
+				st.misses++;
 
-				if (st.online) {
-					log_debug(sprintf('外网不通但会话仍在线 ip=%s，跳过重复登录',
-						st.info.online_ip || '-'));
-					misses = 0;
+				if (st.misses < offline_recheck) {
+					log_debug(sprintf('%s疑似断网（%d/%d），稍后再试', prefix, st.misses, offline_recheck));
 				}
 				else {
-					const res = c.login(user, cfg.password);
-
-					if (res.ok) {
-						log_info(sprintf('断网重连成功 ip=%s msg=%s', res.ip || '-', res.msg || ''));
-						state_write({ ok: true, ip: res.ip, at: time(), msg: res.msg });
-						fails = 0;
-						misses = 0;
+					// 先看 AAA 会话表：会话还在就不重复认证，
+					// 避免撞「在线设备数超限」和密码错误次数限制
+					const online = c.is_online();
+					if (online.online) {
+						log_debug(sprintf('%s外网不通但会话仍在线 ip=%s，跳过重复登录',
+							prefix, online.info.online_ip || '-'));
+						st.misses = 0;
 					}
 					else {
-						fails++;
-						log_warn(sprintf('第 %d 次重连失败 err=%s msg=%s',
-							fails, res.err, res.msg));
-						state_write({ ok: false, ip: res.ip, at: time(),
-						              msg: res.msg, err: res.err });
+						const res = c.login(user, cfg.password);
+
+						if (res.ok) {
+							log_info(sprintf('%s断网重连成功 ip=%s msg=%s',
+								prefix, res.ip || '-', res.msg || ''));
+							state_write({ ok: true, ip: res.ip, at: time(), msg: res.msg,
+								interface: t.name || '', local_ip: t.ip || '' });
+							st.fails = 0;
+							st.misses = 0;
+						}
+						else {
+							st.fails++;
+							log_warn(sprintf('%s第 %d 次重连失败 err=%s msg=%s',
+								prefix, st.fails, res.err, res.msg));
+							state_write({ ok: false, ip: res.ip, at: time(),
+								msg: res.msg, err: res.err,
+								interface: t.name || '', local_ip: t.ip || '' });
+						}
 					}
 				}
 			}
 		}
 
+		let max_fails = 0;
+		const sk = keys(states);
+		for (let i = 0; i < length(sk); i++)
+			max_fails = imax(max_fails, states[sk[i]].fails);
+
 		let sleep_s = interval;
-		if (fails >= max_fail)
-			sleep_s = imin(300, retry_delay * fails);
+		if (max_fails >= max_fail)
+			sleep_s = imin(300, retry_delay * max_fails);
 
 		// 分片 sleep，便于及时响应停止
 		for (let i = 0; i < sleep_s; i++)
@@ -376,11 +528,17 @@ function cmd_daemon(cfg, args) {
 function main(argv) {
 	// ucode 的 ARGV 不含脚本名：ARGV[0] 就是第一个参数
 	const cmd = argv[0] || 'status';
-	const args = { json: false };
+	const args = { json: false, iface: null };
 
 	for (let i = 1; i < length(argv); i++) {
 		if (argv[i] == '--json')
 			args.json = true;
+		else if (argv[i] == '--iface' && i + 1 < length(argv)) {
+			args.iface = argv[i + 1];
+			i++;
+		}
+		else if (match(argv[i], /^--iface=(.+)$/))
+			args.iface = match(argv[i], /^--iface=(.+)$/)[1];
 		else if (match(argv[i], /^[0-9]+$/))
 			args.n = int(argv[i]);
 	}

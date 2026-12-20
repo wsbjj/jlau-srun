@@ -50,6 +50,7 @@ echo "== 检查文件 =="
 for f in \
 	root/usr/bin/jlau-srun \
 	root/usr/libexec/jlau-srun/crypto.uc \
+	root/usr/libexec/jlau-srun/net.uc \
 	root/usr/libexec/jlau-srun/http.uc \
 	root/usr/libexec/jlau-srun/client.uc \
 	root/etc/init.d/jlau-srun \
@@ -113,7 +114,7 @@ set -- \
 	--info "license:MIT" \
 	--info "origin:$PKG_NAME" \
 	--info "maintainer:jlau-srun contributors" \
-	--info "depends:ucode ucode-mod-fs ucode-mod-math ucode-mod-uci ucode-mod-log luci-base"
+	--info "depends:ucode ucode-mod-fs ucode-mod-math ucode-mod-uci ucode-mod-log luci-base curl"
 
 # 安装/卸载脚本（apk 用 --script 传目录或单个文件）
 SCRIPTS="$BUILD/scripts"

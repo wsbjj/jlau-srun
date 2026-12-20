@@ -20,9 +20,10 @@ use winit::window::WindowId;
 
 use jlau_srun_menubar::config::{self, Config};
 use jlau_srun_menubar::format::human_bytes;
-use jlau_srun_menubar::monitor::{self, Command, Status, Update};
+use jlau_srun_menubar::monitor::{self, Command, InterfaceState, Status, Update};
+use jlau_srun_menubar::net;
 use jlau_srun_menubar::selfservice::{self, Device};
-use jlau_srun_menubar::srun::{OnlineInfo, SrunClient, internet_ok};
+use jlau_srun_menubar::srun::{OnlineInfo, SrunClient};
 use jlau_srun_menubar::{crypt, platform, update};
 
 const BADGE: &str = "校";
@@ -40,6 +41,8 @@ const ID_DEVICES_REFRESH: &str = "devices_refresh";
 const ID_SELF_SERVICE: &str = "self_service";
 const ID_INTERVAL_CUSTOM: &str = "interval_custom";
 const INTERVAL_PREFIX: &str = "interval_";
+const IFACE_LOGIN_PREFIX: &str = "iface_login:";
+const IFACE_LOGOUT_PREFIX: &str = "iface_logout:";
 const PRESETS: [u64; 5] = [10, 30, 60, 120, 300];
 /// 在线设备列表的自动刷新间隔
 const DEVICES_TTL: std::time::Duration = std::time::Duration::from_secs(300);
@@ -66,6 +69,8 @@ struct App {
     status: Status,
     detail: String,
     info: Option<OnlineInfo>,
+    /// 每张网卡的状态（多网卡分别登录）
+    interfaces: Vec<InterfaceState>,
     last_check: Option<Instant>,
     cmd_tx: Sender<Command>,
     proxy: EventLoopProxy<UserEvent>,
@@ -91,6 +96,7 @@ impl App {
             status: Status::Checking,
             detail: "启动中…".into(),
             info: None,
+            interfaces: Vec::new(),
             last_check: None,
             cmd_tx,
             proxy,
@@ -155,6 +161,68 @@ impl App {
         submenu
     }
 
+    /// 「网卡」子菜单：每张网卡一个子菜单，显示状态并可单独登录/下线。
+    fn build_interfaces_menu(&self) -> Submenu {
+        let online = self
+            .interfaces
+            .iter()
+            .filter(|s| matches!(s.status, Status::Online | Status::LoggedIn))
+            .count();
+        let title = if self.interfaces.is_empty() {
+            "网卡（0）".to_string()
+        } else {
+            format!("网卡（{online}/{} 在线）", self.interfaces.len())
+        };
+        let submenu = Submenu::with_id("interfaces", title, true);
+        if self.interfaces.is_empty() {
+            let _ = submenu.append(&MenuItem::new("未发现可用网卡", false, None));
+            return submenu;
+        }
+        for st in &self.interfaces {
+            let item = Submenu::with_id(format!("iface:{}", st.key()), st.summary(), true);
+            let _ = item.append(&MenuItem::new(format!("   {}", st.detail), false, None));
+            if let Some(info) = &st.info
+                && info.online
+            {
+                if !info.product.is_empty() {
+                    let _ = item.append(&MenuItem::new(
+                        format!("   套餐 {}", info.product),
+                        false,
+                        None,
+                    ));
+                }
+                let _ = item.append(&MenuItem::new(
+                    format!(
+                        "   会话 {} 分钟 · ↑{} ↓{}",
+                        info.sum_seconds / 60,
+                        human_bytes(info.bytes_out),
+                        human_bytes(info.bytes_in)
+                    ),
+                    false,
+                    None,
+                ));
+            }
+            let _ = item.append(&PredefinedMenuItem::separator());
+            let key = st.key();
+            let login = MenuItem::with_id(
+                format!("{IFACE_LOGIN_PREFIX}{key}"),
+                "立即登录（此网卡）",
+                true,
+                None,
+            );
+            let logout = MenuItem::with_id(
+                format!("{IFACE_LOGOUT_PREFIX}{key}"),
+                "下线（此网卡）",
+                true,
+                None,
+            );
+            let _ = item.append(&login);
+            let _ = item.append(&logout);
+            let _ = submenu.append(&item);
+        }
+        submenu
+    }
+
     fn build_menu(&self) -> Menu {
         let menu = Menu::new();
 
@@ -188,6 +256,7 @@ impl App {
         }
 
         let _ = menu.append(&self.build_devices_menu());
+        let _ = menu.append(&self.build_interfaces_menu());
 
         let _ = menu.append(&PredefinedMenuItem::separator());
 
@@ -266,8 +335,14 @@ impl App {
                 .join(","),
             None => format!("err:{}", self.devices_error.as_deref().unwrap_or("")),
         };
+        let ifaces_key = self
+            .interfaces
+            .iter()
+            .map(|s| format!("{}|{}|{:?}|{}", s.name, s.ip, s.status, s.detail))
+            .collect::<Vec<_>>()
+            .join(",");
         let fingerprint = format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.status,
             self.detail,
             self.cfg.user,
@@ -277,6 +352,7 @@ impl App {
             self.checking_update,
             self.fetching_devices,
             devices_key,
+            ifaces_key,
             self.info
                 .as_ref()
                 .map(|i| format!("{}|{}|{}", i.online, i.sum_seconds, i.product))
@@ -379,6 +455,14 @@ impl App {
     }
 
     fn handle_menu(&mut self, id: &str) {
+        if let Some(key) = id.strip_prefix(IFACE_LOGIN_PREFIX) {
+            let _ = self.cmd_tx.send(Command::LoginIface(key.to_string()));
+            return;
+        }
+        if let Some(key) = id.strip_prefix(IFACE_LOGOUT_PREFIX) {
+            let _ = self.cmd_tx.send(Command::LogoutIface(key.to_string()));
+            return;
+        }
         if let Some(rest) = id.strip_prefix(INTERVAL_PREFIX) {
             if rest == "custom" {
                 if let Some(secs) = platform::prompt_number("JLAU 校园网", "检测间隔（秒，5–3600）：", self.cfg.interval) {
@@ -539,6 +623,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.status = u.status;
                 self.detail = u.detail;
                 self.info = u.info;
+                self.interfaces = u.interfaces;
                 self.last_check = u.checked_at;
                 self.refresh(false);
                 if matches!(self.status, Status::Online | Status::LoggedIn) {
@@ -586,6 +671,21 @@ impl ApplicationHandler<UserEvent> for App {
 // ---------------------------------------------------------------------------
 // 无界面工具模式
 // ---------------------------------------------------------------------------
+fn cli_targets(cfg: &Config) -> Vec<Option<net::Interface>> {
+    if net::portal_is_loopback(&cfg.portal) || !net::portal_can_bind(&cfg.portal) {
+        return vec![None];
+    }
+    let list = net::list_interfaces();
+    if list.is_empty() {
+        return vec![None];
+    }
+    let preferred = net::default_local_ip(&cfg.portal);
+    net::order_interfaces(list, preferred)
+        .into_iter()
+        .map(Some)
+        .collect()
+}
+
 fn cli_mode(args: &[String]) -> bool {
     if args.iter().any(|arg| arg == "version") {
         println!("{APP_VERSION}");
@@ -615,24 +715,36 @@ fn cli_mode(args: &[String]) -> bool {
             if cfg.user.is_empty() { "(未配置)" } else { &cfg.user }
         );
         println!("间隔: {} 秒 · 自动登录 {}", cfg.interval, cfg.auto_login);
-        println!("外网: {}", if internet_ok(5) { "✅ 通" } else { "❌ 不通" });
-        if let Some(i) = client.online_info() {
-            if i.online {
-                println!(
-                    "会话: {user} @{ip} · {product} · {min} 分钟",
-                    user = i.user_name,
-                    ip = i.online_ip,
-                    product = i.product,
-                    min = i.sum_seconds / 60
-                );
-                println!(
-                    "流量: ↑{} ↓{} · 余额 {} 元",
-                    human_bytes(i.bytes_out),
-                    human_bytes(i.bytes_in),
-                    i.balance
-                );
-            } else {
-                println!("会话: 未登录");
+        let targets = cli_targets(&cfg);
+        println!("网卡: {} 张", targets.len());
+        for target in &targets {
+            let c = match target {
+                Some(iface) => client.with_interface(iface),
+                None => SrunClient::new(&cfg.portal, &cfg.ac_id, 12),
+            };
+            let label = target
+                .as_ref()
+                .map(|i| format!("{} {}", i.name, i.ip_str()))
+                .unwrap_or_else(|| "默认".into());
+            println!("[{label}] 外网: {}", if c.internet_ok(5) { "✅ 通" } else { "❌ 不通" });
+            if let Some(i) = c.online_info() {
+                if i.online {
+                    println!(
+                        "[{label}] 会话: {user} @{ip} · {product} · {min} 分钟",
+                        user = i.user_name,
+                        ip = i.online_ip,
+                        product = i.product,
+                        min = i.sum_seconds / 60
+                    );
+                    println!(
+                        "[{label}] 流量: ↑{} ↓{} · 余额 {} 元",
+                        human_bytes(i.bytes_out),
+                        human_bytes(i.bytes_in),
+                        i.balance
+                    );
+                } else {
+                    println!("[{label}] 会话: 未登录");
+                }
             }
         }
         return true;
@@ -660,10 +772,20 @@ fn cli_mode(args: &[String]) -> bool {
             eprintln!("取不到密码：config.json 的 password 为空，或钥匙串没有该条目");
             return true;
         };
-        match client.login(&cfg.user, &pwd, cfg.compat_md5()) {
-            Ok(o) if o.ok => println!("✅ {}", o.message),
-            Ok(o) => println!("❌ {}", o.describe()),
-            Err(e) => println!("❌ {e}"),
+        for target in cli_targets(&cfg) {
+            let c = match &target {
+                Some(iface) => client.with_interface(iface),
+                None => SrunClient::new(&cfg.portal, &cfg.ac_id, 12),
+            };
+            let label = target
+                .as_ref()
+                .map(|i| format!("{} {}", i.name, i.ip_str()))
+                .unwrap_or_else(|| "默认".into());
+            match c.login(&cfg.user, &pwd, cfg.compat_md5()) {
+                Ok(o) if o.ok => println!("✅ [{label}] {}", o.message),
+                Ok(o) => println!("❌ [{label}] {}", o.describe()),
+                Err(e) => println!("❌ [{label}] {e}"),
+            }
         }
         return true;
     }

@@ -15,7 +15,7 @@ PKG_LICENSE:=MIT
 PKG_MAINTAINER:=jlau-srun contributors
 
 LUCI_TITLE:=吉林农业大学校园网（深澜 SRun）自动登录
-LUCI_DEPENDS:=+lua +luci-base +uclient-fetch
+LUCI_DEPENDS:=+lua +luci-base +uclient-fetch +curl
 LUCI_PKGARCH:=all
 LUCI_DESCRIPTION:=断网自动重连的深澜 SRun 认证客户端，纯 Lua 实现，适配 MT7621 等低配路由器。
 

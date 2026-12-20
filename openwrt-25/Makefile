@@ -20,7 +20,7 @@ PKG_MAINTAINER:=jlau-srun contributors
 
 LUCI_TITLE:=吉林农业大学校园网（深澜 SRun）自动登录
 LUCI_DESCRIPTION:=断网自动重连的深澜 SRun 认证客户端。纯 ucode 实现，无 Lua/luasocket 依赖。
-LUCI_DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-math +ucode-mod-uci +ucode-mod-log +luci-base
+LUCI_DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-math +ucode-mod-uci +ucode-mod-log +luci-base +curl
 LUCI_PKGARCH:=all
 
 include $(TOPDIR)/feeds/luci/luci.mk

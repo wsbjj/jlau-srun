@@ -2,9 +2,12 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use std::net::Ipv4Addr;
+
 use serde_json::Value;
 
 use crate::crypt::{build_chksum, build_info, hmac_md5_hex, md5_concat_hex, sha1_hex};
+use crate::net::{self, Interface};
 
 const CGI: &str = "/cgi-bin";
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
@@ -101,9 +104,18 @@ fn parse_jsonp(text: &str) -> Result<Value, String> {
     serde_json::from_str(&text[start..=end]).map_err(|e| format!("JSON 解析失败: {e}"))
 }
 
+const PROBES: [&str; 3] = [
+    "http://connect.rom.miui.com/generate_204",
+    "http://www.baidu.com/favicon.ico",
+    "http://captive.apple.com/hotspot-detect.html",
+];
+
 pub struct SrunClient {
     pub portal: String,
     pub ac_id: String,
+    timeout_secs: u64,
+    /// 非空时所有门户/探测请求都绑定到这张网卡，用于多网卡分别登录。
+    bind: Option<Interface>,
     agent: ureq::Agent,
 }
 
@@ -116,8 +128,29 @@ impl SrunClient {
         Self {
             portal: portal.trim_end_matches('/').to_string(),
             ac_id: ac_id.to_string(),
+            timeout_secs,
+            bind: None,
             agent,
         }
+    }
+
+    /// 派生一个绑定到指定网卡的客户端（复用同一门户配置）。
+    pub fn with_interface(&self, iface: &Interface) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(self.timeout_secs)))
+            .build()
+            .into();
+        Self {
+            portal: self.portal.clone(),
+            ac_id: self.ac_id.clone(),
+            timeout_secs: self.timeout_secs,
+            bind: Some(iface.clone()),
+            agent,
+        }
+    }
+
+    pub fn bind_interface(&self) -> Option<&Interface> {
+        self.bind.as_ref()
     }
 
     fn get(&self, path: &str, query: &[(&str, String)]) -> Result<String, String> {
@@ -130,6 +163,20 @@ impl SrunClient {
             url.push('=');
             url.push_str(&urlencode(v));
         }
+        if let Some(iface) = &self.bind {
+            let resp = net::http_get_bound(
+                &url,
+                iface,
+                Some(&iface.name),
+                Duration::from_secs(self.timeout_secs),
+                UA,
+                &[],
+            )?;
+            if resp.status >= 400 {
+                return Err(format!("请求失败: HTTP {} {}", resp.status, resp.body));
+            }
+            return Ok(resp.body);
+        }
         let mut resp = self
             .agent
             .get(&url)
@@ -140,6 +187,33 @@ impl SrunClient {
         resp.body_mut()
             .read_to_string()
             .map_err(|e| format!("读取响应失败: {e}"))
+    }
+
+    /// 通过本客户端绑定的网卡探测外网连通性。
+    pub fn internet_ok(&self, timeout_secs: u64) -> bool {
+        let Some(iface) = &self.bind else {
+            return internet_ok(timeout_secs);
+        };
+        let timeout = Duration::from_secs(timeout_secs.max(1));
+        for url in PROBES {
+            let Ok(resp) = net::http_get_bound(url, iface, Some(&iface.name), timeout, UA, &[]) else {
+                continue;
+            };
+            if resp.status >= 400 {
+                continue;
+            }
+            let lower = resp.body.to_lowercase();
+            if lower.contains("<html") && (lower.contains("login") || resp.body.contains("认证")) {
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// 该网卡当前的本地 IPv4（未绑定时为 None）。
+    pub fn bound_ip(&self) -> Option<Ipv4Addr> {
+        self.bind.as_ref().map(|i| i.ip)
     }
 
     pub fn get_challenge(&self, username: &str) -> Result<Challenge, String> {
@@ -382,17 +456,12 @@ fn logout_failure_text(error: &str, error_msg: &str) -> String {
     error_text(error)
 }
 
-/// 外网连通性探测（多目标，任一成功即在线）
+/// 外网连通性探测（多目标，任一成功即在线；走默认路由）
 pub fn internet_ok(timeout_secs: u64) -> bool {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .build()
         .into();
-    const PROBES: [&str; 3] = [
-        "http://connect.rom.miui.com/generate_204",
-        "http://www.baidu.com/favicon.ico",
-        "http://captive.apple.com/hotspot-detect.html",
-    ];
     for url in PROBES {
         match agent.get(url).header("User-Agent", UA).call() {
             Ok(mut resp) => {

@@ -131,6 +131,7 @@ export function create(cfg) {
 	const timeout = int(cfg.timeout || 8);
 	const ua = cfg.ua || http.DEFAULT_UA;
 	const hmd5_mode = cfg.hmd5_mode || 'hmac';
+	const iface = cfg.interface || '';
 
 	let sso = cfg.sso || '';
 	if (sso == '') {
@@ -143,7 +144,7 @@ export function create(cfg) {
 		let url = portal + path;
 		if (pairs && length(pairs) > 0)
 			url += '?' + qs(pairs);
-		return http.get(url, { ua: ua, timeout: timeout });
+		return http.get(url, { ua: ua, timeout: timeout, interface: iface });
 	}
 
 	function get_challenge(username) {
@@ -353,7 +354,7 @@ export function create(cfg) {
 }
 
 // 外网连通性探测：约 204 探测点，顺便识别门户劫持页
-export function internet_ok(timeout, custom) {
+export function internet_ok(timeout, custom, iface) {
 	const probes = [];
 
 	if (custom && custom != '') {
@@ -370,7 +371,7 @@ export function internet_ok(timeout, custom) {
 	}
 
 	for (let i = 0; i < length(probes); i++) {
-		const res = http.get(probes[i], { timeout: timeout || 4, ua: 'jlau-srun/1.0' });
+		const res = http.get(probes[i], { timeout: timeout || 4, ua: 'jlau-srun/1.0', interface: iface || '' });
 		if (!res.ok || res.status < 200 || res.status >= 400)
 			continue;
 

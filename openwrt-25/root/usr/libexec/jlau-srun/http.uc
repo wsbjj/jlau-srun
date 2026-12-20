@@ -76,8 +76,8 @@ function urlencode(s) {
 }
 
 // ---------------------------------------------------------------- popen 后端
-function popen_get(url, opts, timeout) {
-	const backend = detect_backend();
+function popen_get(url, opts, timeout, backend_override) {
+	const backend = backend_override || detect_backend();
 	const t = sprintf('%d', imax(1, int(timeout || 8)));
 	const ua = opts.ua || DEFAULT_UA;
 
@@ -101,8 +101,11 @@ function popen_get(url, opts, timeout) {
 		cmd = `wget -T ${t} -O - --header=${shquote('User-Agent: ' + ua)}${extra} ${shquote(url)} 2>/dev/null`;
 	}
 	else if (backend == 'curl') {
+		let iface_arg = '';
+		if (opts.interface && opts.interface != '')
+			iface_arg = ' --interface ' + shquote(opts.interface);
 		// -D - 把响应头也写到 stdout，-w 追加状态码，这样能取 Set-Cookie
-		cmd = `curl -sS -m ${t} -A ${shquote(ua)}${extra} -D - -w '\\n%{http_code}' ${shquote(url)} 2>/dev/null`;
+		cmd = `curl -sS -m ${t} -A ${shquote(ua)}${extra} -D - -w '\\n%{http_code}'${iface_arg} ${shquote(url)} 2>/dev/null`;
 		with_status = true;
 		with_headers = true;
 	}
@@ -168,7 +171,12 @@ function popen_get(url, opts, timeout) {
 // ---------------------------------------------------------------- 对外接口
 export function get(url, opts) {
 	opts = opts || {};
-	return popen_get(url, opts, opts.timeout || 8);
+	if (opts.interface && opts.interface != '') {
+		if (which('curl'))
+			return popen_get(url, opts, opts.timeout || 8, 'curl');
+		return { ok: false, err: '多网卡绑定需要 curl（opkg install curl）' };
+	}
+	return popen_get(url, opts, opts.timeout || 8, detect_backend());
 }
 
 // 解析 `cb({...})` / 裸 JSON，返回 { ok, data, err }

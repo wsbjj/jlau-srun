@@ -92,6 +92,7 @@ git tag v1.0.0 && git push origin v1.0.0
 - `interval` 检测间隔秒数，范围 5–3600（菜单里可改）
 - `auto_login` 是否断网自动登录
 - `hmd5_mode`：`hmac`（默认）或 `concat`（个别学校变体）
+- 多网卡无需额外配置：启动后自动枚举非回环 IPv4 网卡（过滤 utun/bridge/docker 等虚拟接口），每张网卡绑定 `SO_BINDTODEVICE`（Linux）/ `IP_BOUND_IF`（macOS）并绑定源 IP 后分别检测、登录、下线。门户外网探测与门户接口都走各自网卡，互不串线。HTTPS 门户回退默认路由单网卡。
 
 存密码：
 
@@ -106,6 +107,10 @@ jlau-srun-menubar save-password jlau-srun
    在线
    套餐 20元包月-学生
    会话 706 分钟 · ↑55.2MB ↓98.3MB
+在线设备（2 台） ▸
+网卡（2/2 在线） ▸
+    en0 · 10.7.131.216 · 在线 ▸
+        在线 / 套餐 / 会话 / 立即登录（此网卡） / 下线（此网卡）
 ──────────────
 立即登录 / 立即检测 / 下线
 ──────────────

@@ -4,7 +4,8 @@ use std::process::ExitCode;
 
 use jlau_srun_menubar::config::Config;
 use jlau_srun_menubar::format::human_bytes;
-use jlau_srun_menubar::srun::{SrunClient, internet_ok};
+use jlau_srun_menubar::net;
+use jlau_srun_menubar::srun::SrunClient;
 use jlau_srun_menubar::{selfservice, srun};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,10 +47,30 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
+fn targets(cfg: &Config) -> Vec<Option<net::Interface>> {
+    if net::portal_is_loopback(&cfg.portal) || !net::portal_can_bind(&cfg.portal) {
+        return vec![None];
+    }
+    let list = net::list_interfaces();
+    if list.is_empty() {
+        return vec![None];
+    }
+    let preferred = net::default_local_ip(&cfg.portal);
+    net::order_interfaces(list, preferred)
+        .into_iter()
+        .map(Some)
+        .collect()
+}
+
+fn target_label(target: &Option<net::Interface>) -> String {
+    target
+        .as_ref()
+        .map(|i| format!("{} · {}", i.name, i.ip_str()))
+        .unwrap_or_else(|| "默认路由".into())
+}
+
 fn cmd_status() -> u8 {
     let (cfg, path) = Config::load_or_default();
-    let client = SrunClient::new(&cfg.portal, &cfg.ac_id, 12);
-    let net = internet_ok(5);
 
     let cfg_label = path
         .map(|p| p.display().to_string())
@@ -59,24 +80,38 @@ fn cmd_status() -> u8 {
         "账号    {}",
         if cfg.user.is_empty() { "(未配置)" } else { &cfg.user }
     );
-    println!("外网    {}", if net { "通" } else { "不通" });
 
-    let online = match client.online_info() {
-        Some(info) if info.online => {
-            print_session(&info);
-            true
-        }
-        Some(_) => {
-            println!("状态    未登录");
-            false
-        }
-        None => {
-            println!("状态    查询失败（门户无响应）");
-            false
-        }
-    };
+    let mut healthy = false;
+    let list = targets(&cfg);
+    for target in &list {
+        let client = match target {
+            Some(iface) => SrunClient::new(&cfg.portal, &cfg.ac_id, 12).with_interface(iface),
+            None => SrunClient::new(&cfg.portal, &cfg.ac_id, 12),
+        };
+        println!("网卡    {}", target_label(target));
+        let net_ok = client.internet_ok(5);
+        println!("外网    {}", if net_ok { "通" } else { "不通" });
 
-    if net || online { 0 } else { 1 }
+        let online = match client.online_info() {
+            Some(info) if info.online => {
+                print_session(&info);
+                true
+            }
+            Some(_) => {
+                println!("状态    未登录");
+                false
+            }
+            None => {
+                println!("状态    查询失败（门户无响应）");
+                false
+            }
+        };
+        if net_ok || online {
+            healthy = true;
+        }
+        println!();
+    }
+    if healthy { 0 } else { 1 }
 }
 
 fn print_session(info: &srun::OnlineInfo) {
@@ -134,52 +169,61 @@ fn cmd_login() -> u8 {
         return 1;
     };
 
-    let client = SrunClient::new(&cfg.portal, &cfg.ac_id, 12);
-    match client.login(&cfg.user, &password, cfg.compat_md5()) {
-        Ok(outcome) if outcome.ok => {
-            let message = if outcome.message.is_empty() {
-                "登录成功"
-            } else {
-                &outcome.message
-            };
-            if outcome.ip.is_empty() {
-                println!("{message}");
-            } else {
-                println!("{message}（{}）", outcome.ip);
+    let mut all_ok = true;
+    for target in &targets(&cfg) {
+        let client = match target {
+            Some(iface) => SrunClient::new(&cfg.portal, &cfg.ac_id, 12).with_interface(iface),
+            None => SrunClient::new(&cfg.portal, &cfg.ac_id, 12),
+        };
+        let label = target_label(target);
+        match client.login(&cfg.user, &password, cfg.compat_md5()) {
+            Ok(outcome) if outcome.ok => {
+                let message = if outcome.message.is_empty() {
+                    "登录成功"
+                } else {
+                    &outcome.message
+                };
+                if outcome.ip.is_empty() {
+                    println!("[{label}] {message}");
+                } else {
+                    println!("[{label}] {message}（{}）", outcome.ip);
+                }
             }
-            0
-        }
-        Ok(outcome) => {
-            let message = outcome.describe();
-            if outcome.ip.is_empty() {
-                eprintln!("登录失败：{message}");
-            } else {
-                eprintln!("登录失败：{message}（{}）", outcome.ip);
+            Ok(outcome) => {
+                all_ok = false;
+                let message = outcome.describe();
+                if outcome.ip.is_empty() {
+                    eprintln!("[{label}] 登录失败：{message}");
+                } else {
+                    eprintln!("[{label}] 登录失败：{message}（{}）", outcome.ip);
+                }
             }
-            1
-        }
-        Err(e) => {
-            eprintln!("登录失败：{e}");
-            1
+            Err(e) => {
+                all_ok = false;
+                eprintln!("[{label}] 登录失败：{e}");
+            }
         }
     }
+    if all_ok { 0 } else { 1 }
 }
 
 fn cmd_logout() -> u8 {
     let (cfg, _) = Config::load_or_default();
-    let client = SrunClient::new(&cfg.portal, &cfg.ac_id, 12);
-    match client.logout(&cfg.user) {
-        Ok(message) => {
-            println!("{message}");
-            0
-        }
-        Err(e) if e == "当前不在线" => {
-            println!("{e}");
-            0
-        }
-        Err(e) => {
-            eprintln!("下线失败：{e}");
-            1
+    let mut all_ok = true;
+    for target in &targets(&cfg) {
+        let client = match target {
+            Some(iface) => SrunClient::new(&cfg.portal, &cfg.ac_id, 12).with_interface(iface),
+            None => SrunClient::new(&cfg.portal, &cfg.ac_id, 12),
+        };
+        let label = target_label(target);
+        match client.logout(&cfg.user) {
+            Ok(message) => println!("[{label}] {message}"),
+            Err(e) if e == "当前不在线" => println!("[{label}] {e}"),
+            Err(e) => {
+                all_ok = false;
+                eprintln!("[{label}] 下线失败：{e}");
+            }
         }
     }
+    if all_ok { 0 } else { 1 }
 }

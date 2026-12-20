@@ -6,6 +6,7 @@
 - XXTEA / MD5 / HMAC-MD5 / SHA1 / 深澜换表 base64 全部用 Lua 5.1 算术模拟实现，**没有 `bit` 库依赖**（22.03 的 lua 包不再保证带 `bit32`）。
 - 单个登录请求在 K2P 上 < 50 ms，常驻内存约 1.5 MB。
 - 断网自动重连；**重连前先查 AAA 会话表**，会话还在就不重复认证，避免撞「在线设备数超限」和密码错误次数限制。
+- **多网卡**：自动发现所有带 IPv4 的上行接口（ubus / ip / ifconfig 回退），每张接口通过 `curl --interface` 分别检测、登录、下线；`status --json` 附带 `interfaces` 明细，`--iface wan` 可只操作指定接口。
 
 ## 一、装到 K2P
 
@@ -27,7 +28,7 @@ opkg install /tmp/luci-app-jlau-srun_1.0.0_all.ipk
 /etc/init.d/jlau-srun start
 ```
 
-依赖只有 `lua`、`luci-base`，`uclient-fetch` 是 base 自带的。
+依赖：`lua`、`luci-base`、`uclient-fetch`（base 自带）和 `curl`（多网卡绑定接口用；单网卡也仍优先走 `uclient-fetch`）。
 
 ### 方式 B：作为 OpenWrt 包编译
 
@@ -59,10 +60,11 @@ config jlau-srun 'main'
 ## 三、命令行
 
 ```bash
-jlau-srun login            # 登录一次
-jlau-srun logout           # 下线
-jlau-srun status           # 在线状态 + 外网连通
-jlau-srun status --json    # 给 LuCI / 脚本用
+jlau-srun login            # 登录一次（全部发现到的网卡）
+jlau-srun logout           # 下线（全部网卡）
+jlau-srun status           # 在线状态 + 外网连通（按网卡分组）
+jlau-srun status --json    # 给 LuCI / 脚本用（顶层兼容旧字段，interfaces 给各网卡明细）
+jlau-srun login --iface wan  # 只操作指定网卡（名称或 IP）
 jlau-srun probe            # 诊断：门户、本机 IP、challenge、HTTP 后端
 jlau-srun devices          # 自助服务 :8800 在线设备表
 jlau-srun daemon           # 守护（init 脚本调它）

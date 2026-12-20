@@ -61,6 +61,9 @@ function M.new(cfg)
     os_name_short = cfg.os_name_short or "Windows",
     double_stack = tostring(cfg.double_stack or "0"),
     hmd5_mode = cfg.hmd5_mode or "hmac",
+    -- 多网卡：interface 为设备名（curl --interface），bind_ip 为本地源地址
+    interface = cfg.interface or "",
+    bind_ip = cfg.bind_ip or "",
   }
   if self.sso == "" then
     local host = self.portal:match("^https?://([^:/]+)")
@@ -82,7 +85,12 @@ end
 function M:_get(path, params)
   local url = self.portal .. path
   if params and #params > 0 then url = url .. "?" .. qs(params) end
-  return http.get(url, { ua = self.ua, timeout = self.timeout })
+  return http.get(url, {
+    ua = self.ua,
+    timeout = self.timeout,
+    interface = self.interface,
+    bind_ip = self.bind_ip,
+  })
 end
 
 function M:get_challenge(username)
@@ -274,7 +282,7 @@ end
 --- 外网连通性探测（约 204 探测点 + 门户劫持识别）
 --- @param timeout number
 --- @param custom string|nil 逗号分隔的自定义探测地址
-function M.internet_ok(timeout, custom)
+function M.internet_ok(timeout, custom, interface, bind_ip)
   local probes = {}
   if custom and custom ~= "" then
     for u in custom:gmatch("[^,%s]+") do probes[#probes + 1] = u end
@@ -287,7 +295,12 @@ function M.internet_ok(timeout, custom)
     }
   end
   for _, url in ipairs(probes) do
-    local res = http.get(url, { timeout = timeout or 4, ua = "jlau-srun/1.0" })
+    local res = http.get(url, {
+      timeout = timeout or 4,
+      ua = "jlau-srun/1.0",
+      interface = interface or "",
+      bind_ip = bind_ip or "",
+    })
     if res and res.status and res.status >= 200 and res.status < 400 then
       local body = (res.body or ""):lower()
       if not (body:find("<html", 1, true) and (body:find("login", 1, true) or body:find("认证", 1, true))) then

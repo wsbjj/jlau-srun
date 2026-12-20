@@ -66,6 +66,13 @@ local function luasocket_get(url, opts, timeout)
 
   local tcp = socket.tcp()
   tcp:settimeout(timeout)
+  if opts.bind_ip and opts.bind_ip ~= "" then
+    local bok, berr = tcp:bind(opts.bind_ip, 0)
+    if not bok then
+      tcp:close()
+      return nil, "绑定本地地址失败 " .. tostring(opts.bind_ip) .. " " .. tostring(berr)
+    end
+  end
   local ok, err = tcp:connect(host, tonumber(port))
   if not ok then return nil, "连接失败 " .. host .. ":" .. port .. " " .. tostring(err) end
 
@@ -130,8 +137,8 @@ end
 -- ------------------------------------------------------------- popen 后端
 -- 说明：门户是纯 http，这里只关心「拿到 body」和「HTTP 状态码大致是否成功」。
 -- curl 可用 -w 取真实状态码；wget/uclient-fetch 用退出码判定（非 0 视为失败）。
-local function popen_get(url, opts, timeout)
-  local backend = detect_backend()
+local function popen_get(url, opts, timeout, forced_backend)
+  local backend = forced_backend or detect_backend()
   local t = tostring(math.max(1, math.floor(tonumber(timeout) or 8)))
   local ua_raw = opts.ua or "jlau-srun/1.0"
   local ua = shell_quote(ua_raw)
@@ -163,9 +170,13 @@ local function popen_get(url, opts, timeout)
     for _, h in ipairs(hdr_args) do
       extra = extra .. " -H " .. shell_quote(h)
     end
+    local iface_arg = ""
+    if opts.interface and opts.interface ~= "" then
+      iface_arg = " --interface " .. shell_quote(opts.interface)
+    end
     -- -D - 把响应头打到 stdout，随后跟 body 和状态码，便于拿到 Set-Cookie
-    cmd = string.format("curl -sS -m %s -A %s%s -D - -w '\\n%%{http_code}' %s 2>/dev/null",
-      t, ua, extra, shell_quote(url))
+    cmd = string.format("curl -sS -m %s -A %s%s -D - -w '\\n%%{http_code}'%s %s 2>/dev/null",
+      t, ua, extra, iface_arg, shell_quote(url))
     with_status = true
     with_headers = true
   else
@@ -218,11 +229,21 @@ end
 function M.get(url, opts)
   opts = opts or {}
   local timeout = opts.timeout or 8
+  if opts.interface and opts.interface ~= "" then
+    -- 指定网卡时必须能强制出口：curl --interface 最可靠（按设备名绑定）
+    if which("curl") then
+      return popen_get(url, opts, timeout, "curl")
+    end
+    if pcall(require, "socket") then
+      return luasocket_get(url, opts, timeout)
+    end
+    return nil, "多网卡绑定需要 curl（opkg install curl）"
+  end
   local backend = detect_backend()
   if backend == "luasocket" then
     return luasocket_get(url, opts, timeout)
   end
-  return popen_get(url, opts, timeout)
+  return popen_get(url, opts, timeout, backend)
 end
 
 -- ---------------------------------------------------------------- 工具函数

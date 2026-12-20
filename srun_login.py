@@ -245,11 +245,13 @@ class LoginResult:
 # ----------------------------------------------------------------------------
 class SrunClient:
     def __init__(self, portal: str = DEFAULT_PORTAL, ac_id: str = DEFAULT_AC_ID,
-                 timeout: float = 12.0, ua: str = DEFAULT_UA, insecure_tls: bool = True):
+                 timeout: float = 12.0, ua: str = DEFAULT_UA, insecure_tls: bool = True,
+                 iface: Optional["NetInterface"] = None):
         self.portal = portal.rstrip("/")
         self.ac_id = str(ac_id)
         self.timeout = timeout
         self.ua = ua
+        self.iface = iface
         self._ssl_ctx = None
         if self.portal.startswith("https") and insecure_tls:
             import ssl
@@ -257,6 +259,11 @@ class SrunClient:
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
             self._ssl_ctx = ctx
+
+    def for_interface(self, iface: Optional["NetInterface"]) -> "SrunClient":
+        """派生绑定到指定网卡的客户端（None 表示走默认路由）。"""
+        return SrunClient(self.portal, self.ac_id, self.timeout, self.ua,
+                          insecure_tls=self._ssl_ctx is not None, iface=iface)
 
     # ---------------- HTTP ----------------
     def _get(self, path: str, params: Optional[Dict[str, Any]] = None,
@@ -268,6 +275,15 @@ class SrunClient:
                 q["callback"] = callback
             url += "?" + urllib.parse.urlencode(q)
         log.debug("GET %s", url)
+        if self.iface is not None:
+            status, body = http_get_bound(url, self.iface, self.timeout, headers={
+                "User-Agent": self.ua,
+                "Accept": "*/*",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+            })
+            if status >= 400:
+                raise RuntimeError(f"HTTP {status} {path}: {body[:200]}")
+            return body
         req = urllib.request.Request(url, headers={
             "User-Agent": self.ua,
             "Accept": "*/*",
@@ -446,11 +462,122 @@ def resolve_password(value: str, cfg: Dict[str, Any]) -> str:
     return value
 
 
-def local_ip_udp() -> str:
+# ----------------------------------------------------------------------------
+# 多网卡发现与绑定
+# ----------------------------------------------------------------------------
+@dataclass
+class NetInterface:
+    name: str
+    ip: str
+
+
+_VIRTUAL_PREFIXES = (
+    "lo", "docker", "veth", "virbr", "vmnet", "vboxnet", "tun", "tap", "utun",
+    "awdl", "llw", "anpi", "gif", "stf", "bridge", "vmenet", "pktap", "ap",
+    "nan", "tailscale", "zt", "wg", "dummy", "cni", "flannel", "kube", "podman",
+)
+
+
+def is_virtual_name(name: str) -> bool:
+    if name == "br0" or name.startswith("br-") or name.startswith("br0."):
+        return True
+    return any(name.startswith(p) for p in _VIRTUAL_PREFIXES)
+
+
+def is_usable_ip(ip: str) -> bool:
     try:
+        addr = socket.inet_aton(ip)
+    except OSError:
+        return False
+    first, second = addr[0], addr[1]
+    return not (first == 127 or first == 0 or first >= 224 or (first == 169 and second == 254))
+
+
+def _parse_ifconfig(text: str) -> List[NetInterface]:
+    """解析 macOS / Linux / BusyBox 的 ifconfig 输出。"""
+    out: List[NetInterface] = []
+    name = ""
+    for line in text.splitlines():
+        if line and not line[0].isspace():
+            m = re.match(r"^([^:\s]+)", line)
+            name = m.group(1) if m else ""
+            continue
+        if not name:
+            continue
+        m = re.search(r"\binet (?:addr:)?(\d+\.\d+\.\d+\.\d+)", line)
+        if m:
+            out.append(NetInterface(name=name, ip=m.group(1)))
+    return out
+
+
+def _parse_ip_addr_o(text: str) -> List[NetInterface]:
+    out: List[NetInterface] = []
+    for line in text.splitlines():
+        m = re.match(r"^\d+:\s+([^:@\s]+)(?:@\S+)?:\s+.*\binet\s+(\d+\.\d+\.\d+\.\d+)/", line)
+        if m:
+            out.append(NetInterface(name=m.group(1), ip=m.group(2)))
+    return out
+
+
+def list_interfaces() -> List[NetInterface]:
+    """列出可用于登录的非回环 IPv4 网卡（过滤隧道/虚拟网桥）。"""
+    items: List[NetInterface] = []
+    try:
+        if sys.platform == "win32":
+            script = ("Get-NetIPAddress -AddressFamily IPv4 | "
+                      "Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | "
+                      "ForEach-Object { \"$($_.InterfaceAlias)|$($_.IPAddress)\" }")
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, timeout=10,
+            )
+            for line in proc.stdout.splitlines():
+                if "|" in line:
+                    name, ip = line.split("|", 1)
+                    items.append(NetInterface(name.strip(), ip.strip()))
+        else:
+            if sys.platform.startswith("linux"):
+                proc = subprocess.run(["ip", "-4", "-o", "addr", "show"],
+                                      capture_output=True, text=True, timeout=5)
+                if proc.returncode == 0:
+                    items = _parse_ip_addr_o(proc.stdout)
+            if not items:
+                proc = subprocess.run(["ifconfig", "-a"], capture_output=True, text=True, timeout=5)
+                items = _parse_ifconfig(proc.stdout)
+    except Exception:
+        items = []
+
+    out: List[NetInterface] = []
+    for it in items:
+        if not it.name or not is_usable_ip(it.ip) or is_virtual_name(it.name):
+            continue
+        if any(x.name == it.name for x in out):
+            continue
+        out.append(it)
+    return out
+
+
+def portal_host(portal: str) -> str:
+    try:
+        return (urllib.parse.urlsplit(portal).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def portal_is_loopback(portal: str) -> bool:
+    host = portal_host(portal)
+    return host in ("localhost", "::1", "0.0.0.0") or host.startswith("127.")
+
+
+def default_local_ip(portal: str = DEFAULT_PORTAL) -> str:
+    try:
+        host = portal_host(portal) or "223.5.5.5"
+        port = 443 if portal.startswith("https://") else 80
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
+        target = infos[0][4]
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.settimeout(2)
-        s.connect(("223.5.5.5", 53))
+        s.connect(target)
         ip = s.getsockname()[0]
         s.close()
         return ip
@@ -458,8 +585,175 @@ def local_ip_udp() -> str:
         return ""
 
 
-def internet_ok(timeout: float = 5.0) -> bool:
-    """多目标探测，任一 2xx/3xx 即认为在线。"""
+def local_ip_udp() -> str:
+    return default_local_ip()
+
+
+def order_interfaces(ifaces: List[NetInterface], preferred_ip: str) -> List[NetInterface]:
+    return sorted(ifaces, key=lambda it: (it.ip != preferred_ip, it.name))
+
+
+def targets_for(cfg: Dict[str, Any], only: str = "") -> List[Optional[NetInterface]]:
+    """返回本轮要操作的网卡；回环门户/找不到网卡时退回默认路由单个目标。"""
+    portal = str(cfg.get("portal", DEFAULT_PORTAL) or DEFAULT_PORTAL)
+    if (portal_is_loopback(portal) or not portal.startswith("http://")) and not only:
+        return [None]
+    items = order_interfaces(list_interfaces(), default_local_ip(portal))
+    if only:
+        items = [it for it in items if only in (it.name, it.ip)]
+    if not items and not only:
+        return [None]
+    return list(items)
+
+
+def target_label(target: Optional[NetInterface]) -> str:
+    return f"{target.name} · {target.ip}" if target else "默认路由"
+
+
+def bind_to_device(sock: socket.socket, name: str) -> None:
+    """把 socket 强制绑定到物理接口。"""
+    try:
+        if sys.platform.startswith("linux"):
+            so_bindtodevice = getattr(socket, "SO_BINDTODEVICE", 25)
+            sock.setsockopt(socket.SOL_SOCKET, so_bindtodevice, name.encode() + b"\x00")
+        elif sys.platform == "darwin":
+            index = socket.if_nametoindex(name)
+            ip_bound_if = 25
+            sock.setsockopt(socket.IPPROTO_IP, ip_bound_if, index)
+    except (AttributeError, OSError):
+        # 非 Linux/macOS（如 Windows）退化为只绑定源 IP
+        pass
+
+
+def _parse_http_response(raw: bytes) -> Tuple[int, str]:
+    sep = b"\r\n\r\n"
+    idx = raw.find(sep)
+    sep_len = 4
+    if idx < 0:
+        sep, sep_len = b"\n\n", 2
+        idx = raw.find(sep)
+    if idx < 0:
+        raise RuntimeError("HTTP 响应缺少头部")
+    head = raw[:idx].decode("utf-8", "replace")
+    lines = head.splitlines()
+    status_line = lines[0] if lines else ""
+    parts = status_line.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        raise RuntimeError(f"HTTP 状态行异常: {status_line}")
+    status = int(parts[1])
+    content_length: Optional[int] = None
+    chunked = False
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k, v = k.strip().lower(), v.strip()
+        if k == "content-length":
+            try:
+                content_length = int(v)
+            except ValueError:
+                pass
+        elif k == "transfer-encoding" and "chunked" in v.lower():
+            chunked = True
+    body = raw[idx + sep_len:]
+    if chunked:
+        out = bytearray()
+        pos = 0
+        while True:
+            nl = body.find(b"\r\n", pos)
+            if nl < 0:
+                raise RuntimeError("chunked 响应不完整")
+            size_s = body[pos:nl].split(b";", 1)[0].strip()
+            try:
+                size = int(size_s, 16)
+            except ValueError:
+                raise RuntimeError(f"chunked 块长度非法: {size_s!r}") from None
+            pos = nl + 2
+            if size == 0:
+                break
+            out += body[pos:pos + size]
+            pos += size + 2
+        body = bytes(out)
+    elif content_length is not None:
+        body = body[:content_length]
+    return status, body.decode("utf-8", "replace")
+
+
+def http_get_bound(url: str, iface: NetInterface, timeout: float = 12.0,
+                   headers: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
+    """绑定指定网卡与源地址发起 HTTP/1.1 GET（仅支持 http://）。"""
+    if not url.startswith("http://"):
+        raise RuntimeError("多网卡绑定仅支持 http:// 地址")
+    rest = url[len("http://"):]
+    hostport, _, path = rest.partition("/")
+    path = "/" + path if path or rest.endswith("/") else "/"
+    host, _, port_s = hostport.rpartition(":")
+    if not host:
+        host, port = hostport, 80
+    else:
+        port = int(port_s) if port_s.isdigit() else 80
+        if not port_s.isdigit():
+            host, port = hostport, 80
+
+    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    if not infos:
+        raise RuntimeError(f"{host} 没有 IPv4 地址")
+    remote = infos[0][4]
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        bind_to_device(sock, iface.name)
+        sock.bind((iface.ip, 0))
+        sock.connect(remote)
+        host_header = host if port == 80 else f"{host}:{port}"
+        lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: {host_header}",
+            "Accept: */*",
+            "Connection: close",
+        ]
+        for k, v in (headers or {}).items():
+            lines.append(f"{k}: {v}")
+        lines.extend(["", ""])
+        sock.sendall("\r\n".join(lines).encode("utf-8"))
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            try:
+                data = sock.recv(8192)
+            except socket.timeout:
+                if not chunks:
+                    raise RuntimeError("读取响应超时") from None
+                break
+            if not data:
+                break
+            chunks.append(data)
+            total += len(data)
+            if total > 4 * 1024 * 1024:
+                raise RuntimeError("HTTP 响应超过 4MB")
+            raw = b"".join(chunks)
+            if b"\r\n\r\n" in raw or b"\n\n" in raw:
+                sep = b"\r\n\r\n" if b"\r\n\r\n" in raw else b"\n\n"
+                idx = raw.find(sep)
+                head_low = raw[:idx].decode("latin1").lower()
+                body_len = len(raw) - idx - len(sep)
+                if "transfer-encoding: chunked" in head_low:
+                    if raw.endswith(b"0\r\n\r\n"):
+                        break
+                elif "content-length:" in head_low:
+                    try:
+                        cl = int(head_low.split("content-length:", 1)[1].split("\r\n", 1)[0].split("\n", 1)[0].strip())
+                        if body_len >= cl:
+                            break
+                    except ValueError:
+                        pass
+        return _parse_http_response(b"".join(chunks))
+    finally:
+        sock.close()
+
+
+def internet_ok(timeout: float = 5.0, iface: Optional[NetInterface] = None) -> bool:
+    """多目标探测，任一 2xx/3xx 即认为在线。传 iface 时绑定该网卡。"""
     probes = (
         "http://connect.rom.miui.com/generate_204",
         "http://www.baidu.com/favicon.ico",
@@ -468,12 +762,21 @@ def internet_ok(timeout: float = 5.0) -> bool:
     )
     for url in probes:
         try:
+            if iface is not None:
+                status, body = http_get_bound(url, iface, timeout, headers={"User-Agent": DEFAULT_UA})
+                if status >= 400:
+                    continue
+                low = body.lower()
+                if "<html" in low and ("login" in low or "认证" in body):
+                    continue
+                return True
             req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_UA})
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 if r.status < 400:
-                    body = r.read(4096)
+                    body_raw = r.read(4096)
+                    body = body_raw.decode("utf-8", "replace")
                     # 门户劫持常返回 200 + 登录页，尝试识别
-                    if b"<html" in body.lower() and (b"login" in body.lower() or b"\xe8\xae\xa4\xe8\xaf\x81" in body):
+                    if "<html" in body.lower() and ("login" in body.lower() or "认证" in body):
                         continue
                     return True
         except Exception:
@@ -515,23 +818,34 @@ def print_online(info: Dict[str, Any]) -> None:
 def cmd_probe(args, cfg) -> int:
     c = SrunClient(args.portal, args.ac_id, args.timeout)
     print(f"== 门户探测: {c.portal} ==")
-    print(f"   网卡 IP     : {local_ip_udp() or '未知'}")
+    print(f"   默认路由 IP : {default_local_ip() or '未知'}")
+    targets = targets_for(cfg, args.iface or "")
+    named = order_interfaces(list_interfaces(), default_local_ip(c.portal))
+    print(f"   可用网卡    : {len(named)} 张" + ("（" + "、".join(f"{t.name}={t.ip}" for t in named) + "）" if named else ""))
     try:
         print(f"   门户 ac_id  : {c.portal_ac_id()} (配置使用 {c.ac_id})")
     except Exception as e:
         print(f"   门户 ac_id  : 解析失败 {e}")
-    try:
-        probe_user = str(cfg.get("user", "") or args.user or "test")
-        ch = c.get_challenge(probe_user)
-        print(f"   服务器视角IP: {ch.get('client_ip')}")
-        print(f"   challenge   : {ch.get('challenge')}")
-        print(f"   srun_ver    : {ch.get('srun_ver')}")
-        print(f"   有效期      : {ch.get('expire')} s")
-    except Exception as e:
-        print(f"   challenge 获取失败: {e}")
+    probe_user = str(cfg.get("user", "") or args.user or "test")
+    for target in targets:
+        label = target_label(target)
+        cc = c.for_interface(target)
+        try:
+            ch = cc.get_challenge(probe_user)
+            print(f"[{label}] 服务器视角IP: {ch.get('client_ip')}")
+            print(f"[{label}] challenge   : {ch.get('challenge')}")
+            print(f"[{label}] srun_ver    : {ch.get('srun_ver')}")
+            print(f"[{label}] 有效期      : {ch.get('expire')} s")
+        except Exception as e:
+            print(f"[{label}] challenge 获取失败: {e}")
+        print(f"[{label}] 外网连通    : {'✅ 通' if internet_ok(4, target) else '❌ 不通'}")
     print("-- 在线信息 --")
-    print_online(c.online_info())
-    print(f"-- 外网连通 : {'✅ 通' if internet_ok() else '❌ 不通'} --")
+    for target in targets:
+        label = target_label(target)
+        cc = c.for_interface(target)
+        if target is not None:
+            print(f"[{label}]")
+        print_online(cc.online_info())
     return 0
 
 
@@ -546,39 +860,68 @@ def cmd_login(args, cfg) -> int:
     if not user or not pwd:
         print("缺少账号/密码：--user/--password，config.json，或环境变量 SRUN_USER/SRUN_PASS")
         return 2
-    c = SrunClient(args.portal, args.ac_id, args.timeout)
-    res = c.login(user, pwd, ip=args.ip, hmd5_mode=args.hmd5_mode,
-                  os_name=args.os_name, name=args.name_platform,
-                  double_stack=args.double_stack, trust_online=not args.strict)
-    print(res)
-    if args.show_raw and res.raw:
-        print(json.dumps(res.raw, ensure_ascii=False, indent=2))
-    if res.ok:
-        time.sleep(0.5)
-        print_online(c.online_info())
-    return 0 if res.ok else 1
+    base = SrunClient(args.portal, args.ac_id, args.timeout)
+    targets = [None] if args.ip else targets_for(cfg, args.iface or "")
+    multi = len(targets) > 1 or (len(targets) == 1 and targets[0] is not None)
+    all_ok = True
+    for target in targets:
+        c = base.for_interface(target)
+        res = c.login(user, pwd, ip=args.ip, hmd5_mode=args.hmd5_mode,
+                      os_name=args.os_name, name=args.name_platform,
+                      double_stack=args.double_stack, trust_online=not args.strict)
+        prefix = f"[{target_label(target)}] " if multi else ""
+        print(prefix + str(res))
+        if args.show_raw and res.raw:
+            print(json.dumps(res.raw, ensure_ascii=False, indent=2))
+        all_ok = all_ok and res.ok
+        if res.ok:
+            info = c.online_info()
+            if not multi:
+                time.sleep(0.5)
+                print_online(info)
+            elif info.get("error") == "ok":
+                print(f"   会话: {info.get('online_ip')} · {info.get('products_name')} · "
+                      f"{int(info.get('sum_seconds') or 0) // 60} 分钟")
+    return 0 if all_ok else 1
 
 
 def cmd_logout(args, cfg) -> int:
-    c = SrunClient(args.portal, args.ac_id, args.timeout)
-    ip = args.ip
-    if not ip:
-        ip = c.online_info().get("online_ip", "")
-    resp = c.logout(args.user or str(cfg.get("user", "") or ""), ip)
-    err = str(resp.get("error", ""))
-    ok = err in SUCCESS_ERRORS
-    print("✅ 已下线" if ok else f"❌ 下线失败: {err} {ERROR_MSG.get(err, '')}")
-    if args.show_raw:
-        print(json.dumps(resp, ensure_ascii=False, indent=2))
-    return 0 if ok else 1
+    base = SrunClient(args.portal, args.ac_id, args.timeout)
+    targets = [None] if args.ip else targets_for(cfg, args.iface or "")
+    multi = len(targets) > 1 or (len(targets) == 1 and targets[0] is not None)
+    all_ok = True
+    for target in targets:
+        c = base.for_interface(target)
+        ip = args.ip
+        if not ip:
+            ip = c.online_info().get("online_ip", "")
+        resp = c.logout(args.user or str(cfg.get("user", "") or ""), ip)
+        err = str(resp.get("error", ""))
+        ok = err in SUCCESS_ERRORS
+        prefix = f"[{target_label(target)}] " if multi else ""
+        print(prefix + ("✅ 已下线" if ok else f"❌ 下线失败: {err} {ERROR_MSG.get(err, '')}"))
+        if args.show_raw:
+            print(json.dumps(resp, ensure_ascii=False, indent=2))
+        all_ok = all_ok and ok
+    return 0 if all_ok else 1
 
 
 def cmd_status(args, cfg) -> int:
-    c = SrunClient(args.portal, args.ac_id, args.timeout)
-    print_online(c.online_info())
-    ok = internet_ok()
-    print(f"   外网连通 : {'✅' if ok else '❌'}")
-    return 0 if ok else 1
+    base = SrunClient(args.portal, args.ac_id, args.timeout)
+    targets = targets_for(cfg, args.iface or "")
+    multi = len(targets) > 1 or (len(targets) == 1 and targets[0] is not None)
+    healthy = False
+    for target in targets:
+        c = base.for_interface(target)
+        if multi:
+            print(f"== {target_label(target)} ==")
+        info = c.online_info()
+        print_online(info)
+        ok = internet_ok(5, target)
+        print(f"   外网连通 : {'✅' if ok else '❌'}")
+        if ok or info.get("error") == "ok":
+            healthy = True
+    return 0 if healthy else 1
 
 
 def cmd_daemon(args, cfg) -> int:
@@ -587,31 +930,44 @@ def cmd_daemon(args, cfg) -> int:
         print("缺少账号/密码：--user/--password，config.json，或环境变量 SRUN_USER/SRUN_PASS")
         return 2
     interval = max(10, int(args.interval or cfg.get("interval", 60)))
-    c = SrunClient(args.portal, args.ac_id, args.timeout)
-    log.info("守护启动 账号=%s 门户=%s ac_id=%s 间隔=%ss hmd5=%s",
-             user, c.portal, c.ac_id, interval, args.hmd5_mode)
-    fails = 0
+    base = SrunClient(args.portal, args.ac_id, args.timeout)
+    log.info("守护启动 账号=%s 门户=%s ac_id=%s 间隔=%ss hmd5=%s 网卡=%s",
+             user, base.portal, base.ac_id, interval, args.hmd5_mode,
+             "自动发现" if not args.iface else args.iface)
+    fails: Dict[str, int] = {}
     while True:
         try:
-            if internet_ok():
-                fails = 0
-                log.debug("网络正常")
-            else:
-                res = c.login(user, pwd, hmd5_mode=args.hmd5_mode, trust_online=True)
-                log.info("检测到断网 → %s", res)
-                fails = 0 if res.ok else fails + 1
-                if fails >= 3:
-                    log.warning("连续失败 %d 次，退避 120s 后重试", fails)
-                    time.sleep(120)
-                if args.once:
-                    return 0 if res.ok else 1
+            targets = targets_for(cfg, args.iface or "")
+            all_ok = True
+            for target in targets:
+                key = target.ip if target is not None else "default"
+                label = target_label(target)
+                prefix = f"[{label}] " if target is not None else ""
+                c = base.for_interface(target)
+                try:
+                    if internet_ok(4, target):
+                        fails[key] = 0
+                        log.debug("%s网络正常", prefix)
+                    else:
+                        res = c.login(user, pwd, hmd5_mode=args.hmd5_mode, trust_online=True)
+                        log.info("%s检测到断网 → %s", prefix, res)
+                        fails[key] = 0 if res.ok else fails.get(key, 0) + 1
+                        all_ok = all_ok and res.ok
+                        if fails[key] >= 3:
+                            log.warning("%s连续失败 %d 次，退避 120s 后重试", prefix, fails[key])
+                            time.sleep(120)
+                except Exception as e:
+                    all_ok = False
+                    log.warning("%s异常: %s", prefix, e)
+            if args.once:
+                return 0 if all_ok else 1
         except KeyboardInterrupt:
             log.info("已手动停止")
             return 0
         except Exception as e:
             log.warning("异常: %s", e)
-        if args.once:
-            return 0
+            if args.once:
+                return 1
         time.sleep(interval + random.uniform(0, 3))
 
 
@@ -625,6 +981,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--timeout", type=float, default=12.0)
     common.add_argument("-v", "--verbose", action="store_true")
     common.add_argument("--log", default=None, help="日志文件路径")
+    common.add_argument("--iface", default=None, help="只操作指定网卡（名称或 IP）")
     common.add_argument("--show-raw", action="store_true", help="打印服务端原始响应")
 
     p = argparse.ArgumentParser(

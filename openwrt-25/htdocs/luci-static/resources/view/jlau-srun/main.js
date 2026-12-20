@@ -68,6 +68,16 @@ return view.extend({
 						fmtBytes(st.bytes_in) + ' ↑' + fmtBytes(st.bytes_out)));
 				}
 
+				const ifaces = st.interfaces || [];
+				for (let i = 0; i < ifaces.length; i++) {
+					const it = ifaces[i];
+					rows.push(E('br'));
+					rows.push(E('span', { 'style': 'font-weight:bold' },
+						esc(it['interface'] || _('默认路由')) + (it.local_ip ? ' · ' + esc(it.local_ip) : '')));
+					rows.push(E('span', {}, '  ·  ' + (it.online ? _('在线') : _('未登录')) +
+						'  ·  ' + _('外网') + '：' + (it.internet ? _('通') : _('不通'))));
+				}
+
 				box.innerHTML = '';
 				box.appendChild(E('div', {}, rows));
 			}).catch(() => {});
