@@ -180,8 +180,11 @@ fn target_key(iface: Option<&Interface>) -> String {
 }
 
 fn account_for(iface: Option<&Interface>, cfg: &Config) -> EffectiveAccount {
-    let ip = iface.map(|i| i.ip.to_string());
-    cfg.account_for(iface.map(|i| i.name.as_str()), ip.as_deref())
+    match iface {
+        Some(iface) => cfg.account_for(Some(iface.name.as_str()), Some(&iface.ip.to_string())),
+        // 单网卡默认路由模式：菜单里以「默认」作为条目 key
+        None => cfg.account_for(Some("默认"), None),
+    }
 }
 
 fn login_state(client: &SrunClient, cfg: &Config, acct: &EffectiveAccount) -> InterfaceState {
@@ -289,7 +292,7 @@ fn check_one(
                 name,
                 ip,
                 status: Status::Unconfigured,
-                detail: "未配置账号或密码（免费区域可在可视化配置里设为免登录）".into(),
+                detail: "未配置账号或密码（免费区域可在菜单「网卡账号」里设为免登录）".into(),
                 info: None,
             };
         }
@@ -327,7 +330,7 @@ fn check_one(
             name,
             ip,
             status: Status::Unconfigured,
-            detail: "未配置账号或密码（免费区域可在可视化配置里设为免登录）".into(),
+            detail: "未配置账号或密码（免费区域可在菜单「网卡账号」里设为免登录）".into(),
             info: None,
         };
     }

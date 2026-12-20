@@ -1005,7 +1005,7 @@ def cmd_daemon(args, cfg) -> int:
                     elif not user or not pwd:
                         fails[key] = fails.get(key, 0) + 1
                         all_ok = False
-                        log.warning("%s断网且未配置账号/密码（免费区域可在托盘可视化配置里设为免登录）", prefix)
+                        log.warning("%s断网且未配置账号/密码（免费区域可在托盘菜单「网卡账号」里设为免登录）", prefix)
                     else:
                         res = c.login(user, pwd, hmd5_mode=args.hmd5_mode, trust_online=True)
                         log.info("%s检测到断网 → %s", prefix, res)

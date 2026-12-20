@@ -18,8 +18,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
-use jlau_srun_menubar::config::{self, Config};
-use jlau_srun_menubar::config_ui;
+use jlau_srun_menubar::config::{self, Config, InterfaceAccount};
 use jlau_srun_menubar::format::human_bytes;
 use jlau_srun_menubar::monitor::{self, Command, InterfaceState, Status, Update};
 use jlau_srun_menubar::net;
@@ -33,7 +32,6 @@ const ID_LOGIN: &str = "login";
 const ID_CHECK: &str = "check";
 const ID_LOGOUT: &str = "logout";
 const ID_CONFIG: &str = "config";
-const ID_CONFIG_UI: &str = "config_ui";
 const ID_LOG: &str = "log";
 const ID_UPDATE: &str = "update";
 const ID_QUIT: &str = "quit";
@@ -44,6 +42,10 @@ const ID_SELF_SERVICE: &str = "self_service";
 const ID_INTERVAL_CUSTOM: &str = "interval_custom";
 const INTERVAL_PREFIX: &str = "interval_";
 const IFACE_SELECT_PREFIX: &str = "iface_select:";
+const IFACE_MODE_AUTO_PREFIX: &str = "iface_mode_auto:";
+const IFACE_MODE_FREE_PREFIX: &str = "iface_mode_free:";
+const IFACE_SET_ACCT_PREFIX: &str = "iface_set_acct:";
+const IFACE_CLEAR_ACCT_PREFIX: &str = "iface_clear_acct:";
 const ID_LOGIN_ALL: &str = "login_all";
 const ID_LOGOUT_ALL: &str = "logout_all";
 const PRESETS: [u64; 5] = [10, 30, 60, 120, 300];
@@ -248,6 +250,80 @@ impl App {
         submenu
     }
 
+    /// 每张网卡的原生菜单设置：账号、免费区域（免登录）
+    fn build_accounts_menu(&self) -> Submenu {
+        let submenu = Submenu::with_id("iface_accounts", "网卡账号", true);
+        if self.interfaces.is_empty() {
+            let _ = submenu.append(&MenuItem::new("未发现可用网卡", false, None));
+            return submenu;
+        }
+        for st in &self.interfaces {
+            // 优先用已保存的条目 key（网卡名或 IP），没有则默认用网卡名
+            let key = if self.cfg.interface_accounts.contains_key(&st.name) {
+                st.name.as_str()
+            } else if !st.ip.is_empty() && self.cfg.interface_accounts.contains_key(&st.ip) {
+                st.ip.as_str()
+            } else {
+                st.name.as_str()
+            };
+            let entry = self.cfg.interface_accounts.get(key);
+            let free = entry.is_some_and(InterfaceAccount::is_free);
+            let has_entry = entry.is_some();
+            let current = if free {
+                "免费区域（免登录）".to_string()
+            } else if let Some(user) = entry
+                .map(|e| e.user.trim())
+                .filter(|u| !u.is_empty())
+            {
+                format!("{user}（独立账号）")
+            } else if self.cfg.user.trim().is_empty() {
+                "未配置（默认账号）".to_string()
+            } else {
+                format!("{}（默认账号）", self.cfg.user.trim())
+            };
+
+            let where_ = if st.ip.is_empty() {
+                st.name.clone()
+            } else {
+                format!("{} · {}", st.name, st.ip)
+            };
+            let item = Submenu::with_id(format!("iface_acct:{key}"), where_, true);
+            let _ = item.append(&MenuItem::new(format!("当前账号: {current}"), false, None));
+            let _ = item.append(&PredefinedMenuItem::separator());
+            let auto = CheckMenuItem::with_id(
+                format!("{IFACE_MODE_AUTO_PREFIX}{key}"),
+                "自动登录",
+                true,
+                !free,
+                None,
+            );
+            let free_item = CheckMenuItem::with_id(
+                format!("{IFACE_MODE_FREE_PREFIX}{key}"),
+                "免费区域（免登录）",
+                true,
+                free,
+                None,
+            );
+            let _ = item.append_items(&[&auto, &free_item]);
+            let _ = item.append(&PredefinedMenuItem::separator());
+            let set = MenuItem::with_id(
+                format!("{IFACE_SET_ACCT_PREFIX}{key}"),
+                "设置账号…",
+                true,
+                None,
+            );
+            let clear = MenuItem::with_id(
+                format!("{IFACE_CLEAR_ACCT_PREFIX}{key}"),
+                "清除独立配置（用默认账号）",
+                has_entry,
+                None,
+            );
+            let _ = item.append_items(&[&set, &clear]);
+            let _ = submenu.append(&item);
+        }
+        submenu
+    }
+
     fn build_menu(&self) -> Menu {
         let menu = Menu::new();
 
@@ -296,6 +372,7 @@ impl App {
         }
 
         let _ = menu.append(&self.build_devices_menu());
+        let _ = menu.append(&self.build_accounts_menu());
         #[cfg(not(target_os = "macos"))]
         let _ = menu.append(&self.build_interfaces_menu());
 
@@ -358,10 +435,6 @@ impl App {
         let _ = settings.append(&intervals);
         let _ = settings.append(&auto);
         let _ = menu.append(&settings);
-
-        // 可视化配置：自动发现网卡，逐张填账号 / 设为免费区域
-        let config_ui_item = MenuItem::with_id(ID_CONFIG_UI, "可视化配置…", true, None);
-        let _ = menu.append(&config_ui_item);
 
         // ---- 其他 ----
         let cfg_item = MenuItem::with_id(ID_CONFIG, "打开配置文件", true, None);
@@ -549,7 +622,134 @@ impl App {
         self.refresh(true);
     }
 
+    fn set_interface_mode(&mut self, key: &str, free: bool) {
+        let empty = {
+            let entry = self
+                .cfg
+                .interface_accounts
+                .entry(key.to_string())
+                .or_default();
+            if free {
+                entry.mode = "free".into();
+                false
+            } else {
+                entry.mode.clear();
+                entry.user.trim().is_empty() && entry.password.is_empty()
+            }
+        };
+        if empty {
+            self.cfg.interface_accounts.remove(key);
+        }
+        let message = if free {
+            format!("{key} 已设为免费区域（免登录）")
+        } else {
+            format!("{key} 已切换为自动登录")
+        };
+        match self.persist() {
+            Ok(()) => {
+                self.detail = message.clone();
+                let _ = platform::log_status(&message);
+            }
+            Err(e) => self.detail = format!("保存失败: {e}"),
+        }
+        let _ = self.cmd_tx.send(Command::CheckNow);
+        self.refresh(true);
+    }
+
+    fn prompt_interface_account(&mut self, key: &str) {
+        let existing = self.cfg.interface_accounts.get(key).cloned();
+        let current_user = existing
+            .as_ref()
+            .map(|e| e.user.trim())
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.cfg.user.clone());
+        let title = format!("JLAU 校园网 · {key}");
+        let Some(user_raw) = platform::prompt_text(
+            &title,
+            &format!("{key} 的校园网账号（学号）："),
+            &current_user,
+        ) else {
+            return;
+        };
+        let user = user_raw.trim().to_string();
+        if user.is_empty() {
+            self.detail = "账号不能为空，未保存".into();
+            self.refresh(true);
+            return;
+        }
+        let keep_hint = existing
+            .as_ref()
+            .is_some_and(|e| !e.password.is_empty());
+        let prompt = if keep_hint {
+            format!("{key} 的校园网密码（留空保留原密码）：")
+        } else {
+            format!("{key} 的校园网密码：")
+        };
+        let Some(pwd_raw) = platform::prompt_password(&title, &prompt) else {
+            return;
+        };
+        let password = if pwd_raw.is_empty() {
+            existing.as_ref().map(|e| e.password.clone()).unwrap_or_default()
+        } else {
+            pwd_raw
+        };
+        if password.is_empty() {
+            self.detail = "密码不能为空，未保存".into();
+            self.refresh(true);
+            return;
+        }
+        self.cfg.interface_accounts.insert(
+            key.to_string(),
+            InterfaceAccount {
+                user: user.clone(),
+                password,
+                mode: String::new(),
+            },
+        );
+        let message = format!("{key} 已设为账号 {user}（自动登录）");
+        match self.persist() {
+            Ok(()) => {
+                self.detail = message.clone();
+                let _ = platform::log_status(&message);
+            }
+            Err(e) => self.detail = format!("保存失败: {e}"),
+        }
+        let _ = self.cmd_tx.send(Command::CheckNow);
+        self.refresh(true);
+    }
+
+    fn clear_interface_account(&mut self, key: &str) {
+        self.cfg.interface_accounts.remove(key);
+        let message = format!("{key} 已清除独立配置，使用默认账号");
+        match self.persist() {
+            Ok(()) => {
+                self.detail = message.clone();
+                let _ = platform::log_status(&message);
+            }
+            Err(e) => self.detail = format!("保存失败: {e}"),
+        }
+        let _ = self.cmd_tx.send(Command::CheckNow);
+        self.refresh(true);
+    }
+
     fn handle_menu(&mut self, id: &str) {
+        if let Some(key) = id.strip_prefix(IFACE_MODE_FREE_PREFIX) {
+            self.set_interface_mode(key, true);
+            return;
+        }
+        if let Some(key) = id.strip_prefix(IFACE_MODE_AUTO_PREFIX) {
+            self.set_interface_mode(key, false);
+            return;
+        }
+        if let Some(key) = id.strip_prefix(IFACE_SET_ACCT_PREFIX) {
+            self.prompt_interface_account(key);
+            return;
+        }
+        if let Some(key) = id.strip_prefix(IFACE_CLEAR_ACCT_PREFIX) {
+            self.clear_interface_account(key);
+            return;
+        }
         if let Some(key) = id.strip_prefix(IFACE_SELECT_PREFIX) {
             if self.interfaces.iter().any(|st| st.key() == key) {
                 self.selected_iface = Some(key.to_string());
@@ -593,27 +793,6 @@ impl App {
                 let _ = self.cmd_tx.send(Command::Logout);
             }
             ID_TOGGLE_AUTO => self.toggle_auto_login(),
-            ID_CONFIG_UI => {
-                let path = self.cfg_path.clone().unwrap_or_else(Config::default_path);
-                if !path.exists() {
-                    if let Err(e) = self.cfg.save(&path) {
-                        self.detail = format!("创建配置失败: {e}");
-                        self.refresh(true);
-                        return;
-                    }
-                    self.cfg_path = Some(path.clone());
-                }
-                match config_ui::open(&path, self.cmd_tx.clone()) {
-                    Ok(()) => {
-                        self.detail = "已在浏览器打开可视化配置".into();
-                        self.refresh(true);
-                    }
-                    Err(e) => {
-                        self.detail = format!("打开可视化配置失败: {e}");
-                        self.refresh(true);
-                    }
-                }
-            }
             ID_CONFIG => {
                 let path = self.cfg_path.clone().unwrap_or_else(Config::default_path);
                 if !path.exists() {
@@ -993,7 +1172,7 @@ fn cli_mode(args: &[String]) -> bool {
                 continue;
             }
             let Some(pwd) = acct.password.as_deref() else {
-                println!("❌ [{label}] 未配置账号或密码（免费区域可在可视化配置里设为免登录）");
+                println!("❌ [{label}] 未配置账号或密码（免费区域可在菜单「网卡账号」里设为免登录）");
                 continue;
             };
             match c.login(&acct.user, pwd, cfg.compat_md5()) {

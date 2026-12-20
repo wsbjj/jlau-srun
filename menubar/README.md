@@ -6,7 +6,7 @@
 - macOS 无 Dock 图标（`LSUIElement` / Accessory 策略）
 - 协议层纯 Rust 实现，与门户 JS 逐字节一致（有单元测试）
 - 设置里直接改「检测间隔」，写入配置文件后立即生效，无需重启
-- 菜单「可视化配置…」自动发现网卡，逐张填账号或标为免费区域（免登录），保存即生效
+- 菜单「网卡账号」逐张设置独立账号或标为免费区域（免登录），原生输入框，保存即生效
 
 ## 三端支持
 
@@ -108,7 +108,7 @@ git tag v1.0.0 && git push origin v1.0.0
 - `password` 写 `keychain:服务名` 时从系统凭据读取（macOS 钥匙串 / Linux secret-tool）
 - `interval` 检测间隔秒数，范围 5–3600（菜单里可改）
 - `auto_login` 是否断网自动登录
-- `interface_accounts`：按网卡单独配置账号，key 为网卡名（如 `en0` / `wlx...`）或 IPv4。条目里 `user` 留空或未命中时回退全局账号；`"mode": "free"` 表示免费区域（免登录）——只探测外网连通性，不发起认证，账号填了也不影响。托盘菜单「可视化配置…」会自动发现网卡并生成这些条目，不用手写网卡名；外网本身可通时任何模式都直接判在线、不登录
+- `interface_accounts`：按网卡单独配置账号，key 为网卡名（如 `en0` / `wlx...`）或 IPv4。条目里 `user` 留空或未命中时回退全局账号；`"mode": "free"` 表示免费区域（免登录）——只探测外网连通性，不发起认证，账号填了也不影响。托盘菜单「网卡账号」自动列出网卡并写入这些条目，不用先知道网卡名；外网本身可通时任何模式都直接判在线、不登录
 - `hmd5_mode`：`hmac`（默认）或 `concat`（个别学校变体）
 - macOS 自动更新下载的是当前平台 `.dmg` 资产，替换当前 `.app` 并保持 `/Applications` 路径不变
 - 网卡选择：macOS 顶部是原生横向分段控件（每段 `网卡名 状态`）；Windows/Linux 用「网卡」子菜单勾选当前网卡。状态区与「立即登录 / 下线」只作用于当前网卡，多网卡时「全部网卡」子菜单提供批量登录/下线
@@ -137,7 +137,7 @@ jlau-srun-menubar save-password jlau-srun
 设置 ▸
     检测间隔（30 秒） ▸  10 秒 / 30 秒 / 60 秒 / 120 秒 / 300 秒 / 自定义…
     断网自动登录 ✓
-可视化配置…                    ← 浏览器打开本地配置页：网卡 1 / 网卡 2 分别填账号或设为免费区域
+网卡账号 ▸                      ← 每张网卡：当前账号 / 自动登录 / 免费区域（免登录）/ 设置账号… / 清除独立配置
 打开配置文件 / 打开日志
 ──────────────
 退出
@@ -182,7 +182,7 @@ jlau-srun-menubar save-password jlau-srun
 - **跨线程**：菜单事件经 `muda::MenuEvent` → `EventLoopProxy`；状态经 `mpsc` 转发到 winit 事件循环，
   不在工作线程碰 UI。
 - **平台抽象**（`platform.rs`）：主目录、打开文件、数值输入框、日志路径、凭据读写各自落地。
-- **可视化配置**（`config_ui.rs`）：进程内起 `127.0.0.1` 随机端口本地 HTTP 服务（随机 token），浏览器表单自动列出发现的网卡，POST 保存写回 `config.json` 并给监控线程发 `CheckNow`；免费区域网卡在监控里只探测连通性不登录。
+- **网卡账号菜单**：`build_accounts_menu` 为每张发现的网卡生成子菜单（当前账号、自动登录 / 免费区域、设置账号…、清除独立配置），原生对话框（macOS `osascript` / Windows `InputBox` / Linux `zenity`·`kdialog`）填账号密码，写入 `config.json` 后发 `CheckNow`；免费区域网卡在监控里只探测连通性不登录。
 - **零图片资源**：App 图标由 `tools/make_icon.swift` 用 AppKit 渲染「校」字生成 icns；
   菜单栏直接用系统文字「校」。
 
@@ -205,7 +205,6 @@ src/main.rs       事件循环 / 菜单栏 / 菜单与设置 / CLI
 src/bin/jlau-srun.rs  独立命令行工具（status / devices / login / logout）
 src/lib.rs        核心库入口，供上面两个二进制共用
 src/monitor.rs    后台线程：检测 + 自动登录 + 命令处理
-src/config_ui.rs  可视化配置本地页：发现网卡 / 逐卡账号 / 免费区域 / 保存写盘
 src/srun.rs       深澜接口（challenge / login / logout / rad_user_info）
 src/crypt.rs      XXTEA / 深澜 base64 / HMAC-MD5 / SHA1（含测试）
 src/config.rs     配置定位、读写、凭据解析

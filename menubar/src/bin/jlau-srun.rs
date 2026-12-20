@@ -192,7 +192,7 @@ fn cmd_login() -> u8 {
         }
         if acct.user.is_empty() {
             all_ok = false;
-            eprintln!("[{label}] {NO_ACCOUNT}（免费区域可在可视化配置里设为免登录）");
+            eprintln!("[{label}] {NO_ACCOUNT}（免费区域可在菜单「网卡账号」里设为免登录）");
             continue;
         }
         let Some(password) = acct.password.as_deref() else {

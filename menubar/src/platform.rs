@@ -108,6 +108,192 @@ pub fn prompt_number(title: &str, prompt: &str, default: u64) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------
+// 文本 / 密码输入框（网卡账号设置）
+// ---------------------------------------------------------------------------
+#[cfg(target_os = "macos")]
+fn applescript_escape(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\n', '\r'], " ")
+}
+
+/// 单行文本输入（设置某张网卡的账号）
+#[cfg(target_os = "macos")]
+pub fn prompt_text(title: &str, prompt: &str, default: &str) -> Option<String> {
+    let script = format!(
+        "text returned of (display dialog \"{}\" default answer \"{}\" with title \"{}\" buttons {{\"取消\", \"下一步\"}} default button \"下一步\")",
+        applescript_escape(prompt),
+        applescript_escape(default),
+        applescript_escape(title)
+    );
+    let out = Command::new("osascript").arg("-e").arg(script).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
+    )
+}
+
+/// 密码输入（隐藏回显）
+#[cfg(target_os = "macos")]
+pub fn prompt_password(title: &str, prompt: &str) -> Option<String> {
+    let script = format!(
+        "text returned of (display dialog \"{}\" default answer \"\" with hidden answer with title \"{}\" buttons {{\"取消\", \"保存\"}} default button \"保存\")",
+        applescript_escape(prompt),
+        applescript_escape(title)
+    );
+    let out = Command::new("osascript").arg("-e").arg(script).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn powershell_escape(text: &str) -> String {
+    text.replace('\'', "''").replace(['\n', '\r'], " ")
+}
+
+#[cfg(target_os = "windows")]
+pub fn prompt_text(title: &str, prompt: &str, default: &str) -> Option<String> {
+    let script = format!(
+        "Add-Type -AssemblyName Microsoft.VisualBasic; \
+         $v=[Microsoft.VisualBasic.Interaction]::InputBox('{}','{}','{}'); \
+         if($v){{[Console]::Out.Write($v)}}",
+        powershell_escape(prompt),
+        powershell_escape(title),
+        powershell_escape(default)
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+#[cfg(target_os = "windows")]
+pub fn prompt_password(title: &str, prompt: &str) -> Option<String> {
+    let script = format!(
+        "Add-Type -AssemblyName Microsoft.VisualBasic; \
+         $v=[Microsoft.VisualBasic.Interaction]::InputBox('{}','{}',''); \
+         if($v){{[Console]::Out.Write($v)}}",
+        powershell_escape(prompt),
+        powershell_escape(title)
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn prompt_text(title: &str, prompt: &str, default: &str) -> Option<String> {
+    // zenity（GNOME）
+    match Command::new("zenity")
+        .args([
+            "--entry",
+            "--title",
+            title,
+            "--text",
+            prompt,
+            "--entry-text",
+            default,
+        ])
+        .output()
+    {
+        Ok(out) => {
+            if !out.status.success() {
+                return None;
+            }
+            return Some(
+                String::from_utf8_lossy(&out.stdout)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string(),
+            );
+        }
+        Err(_) => {}
+    }
+    // kdialog（KDE）
+    match Command::new("kdialog")
+        .args(["--title", title, "--inputbox", prompt, default])
+        .output()
+    {
+        Ok(out) if out.status.success() => Some(
+            String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+        ),
+        Ok(_) => None,
+        Err(_) => {
+            eprintln!("需要 zenity 或 kdialog 才能弹输入框；也可直接改 config.json");
+            None
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn prompt_password(title: &str, prompt: &str) -> Option<String> {
+    match Command::new("zenity")
+        .args([
+            "--entry",
+            "--hide-text",
+            "--title",
+            title,
+            "--text",
+            prompt,
+        ])
+        .output()
+    {
+        Ok(out) => {
+            if !out.status.success() {
+                return None;
+            }
+            return Some(
+                String::from_utf8_lossy(&out.stdout)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string(),
+            );
+        }
+        Err(_) => {}
+    }
+    match Command::new("kdialog")
+        .args(["--title", title, "--password", prompt])
+        .output()
+    {
+        Ok(out) if out.status.success() => Some(
+            String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+        ),
+        Ok(_) => None,
+        Err(_) => {
+            eprintln!("需要 zenity 或 kdialog 才能弹密码框；也可直接改 config.json");
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 日志路径
 // ---------------------------------------------------------------------------
 pub fn log_path() -> PathBuf {
