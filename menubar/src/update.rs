@@ -16,6 +16,76 @@ pub struct UpdateReport {
     pub newer: bool,
 }
 
+/// 读取 macOS 系统代理（`scutil --proxy`），解析 HTTP/HTTPS 代理地址。
+#[cfg(any(target_os = "macos", test))]
+fn parse_scutil_proxy(text: &str) -> Option<String> {
+    let mut https_enable = false;
+    let mut http_enable = false;
+    let mut https_host = String::new();
+    let mut https_port = String::new();
+    let mut http_host = String::new();
+    let mut http_port = String::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(" : ") else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "HTTPSEnable" => https_enable = value == "1",
+            "HTTPSProxy" => https_host = value.to_string(),
+            "HTTPSPort" => https_port = value.to_string(),
+            "HTTPEnable" => http_enable = value == "1",
+            "HTTPProxy" => http_host = value.to_string(),
+            "HTTPPort" => http_port = value.to_string(),
+            _ => {}
+        }
+    }
+    if https_enable && !https_host.is_empty() && !https_port.is_empty() {
+        return Some(format!("http://{https_host}:{https_port}"));
+    }
+    if http_enable && !http_host.is_empty() && !http_port.is_empty() {
+        return Some(format!("http://{http_host}:{http_port}"));
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn system_proxy_url() -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_scutil_proxy(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// 更新请求走系统代理：先看环境变量（`HTTPS_PROXY` 等），macOS 再看系统网络设置。
+/// 很多机器直连 GitHub Release 资产会卡死，必须走本机代理才能下载。
+fn detect_proxy() -> Option<ureq::Proxy> {
+    if let Some(proxy) = ureq::Proxy::try_from_env() {
+        return Some(proxy);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(url) = system_proxy_url()
+        && let Ok(proxy) = ureq::Proxy::new(&url)
+    {
+        return Some(proxy);
+    }
+    None
+}
+
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(Duration::from_secs(20)));
+    if let Some(proxy) = detect_proxy() {
+        builder = builder.proxy(Some(proxy));
+    }
+    builder.build().into()
+}
+
 pub fn check(current: &str) -> UpdateReport {
     match fetch_latest() {
         Ok(release) => {
@@ -68,10 +138,7 @@ fn asset_matches(name: &str, platform: &str) -> bool {
 }
 
 fn fetch_latest() -> Result<Release, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(12)))
-        .build()
-        .into();
+    let agent = http_agent(Duration::from_secs(12));
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let mut response = agent
         .get(&url)
@@ -291,10 +358,7 @@ fn download_file(url: &str, dest: &std::path::Path) -> Result<(), String> {
     use std::fs::File;
     use std::io::copy;
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(180)))
-        .build()
-        .into();
+    let agent = http_agent(Duration::from_secs(180));
     let mut response = agent
         .get(url)
         .header("User-Agent", USER_AGENT)
@@ -360,6 +424,35 @@ mod tests {
     #[test]
     fn missing_component_counts_as_zero() {
         assert_eq!(compare_versions("1.0", "1.0.1"), Ordering::Less);
+    }
+
+    #[test]
+    fn parses_macos_system_proxy() {
+        let text = r#"<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : localhost
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7890
+  SOCKSProxy : 127.0.0.1
+}"#;
+        assert_eq!(
+            super::parse_scutil_proxy(text).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(super::parse_scutil_proxy("<dictionary> { HTTPEnable : 0 }"), None);
+        let only_http = "<dictionary> {\n HTTPEnable : 1\n HTTPProxy : 10.0.0.2\n HTTPPort : 8080\n}";
+        assert_eq!(
+            super::parse_scutil_proxy(only_http).as_deref(),
+            Some("http://10.0.0.2:8080")
+        );
     }
 
     #[test]

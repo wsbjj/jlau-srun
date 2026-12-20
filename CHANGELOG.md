@@ -1,3 +1,11 @@
+## v1.1.2 (2026-12-20)
+
+### 修复
+
+- **macOS 自动更新下载超时**：更新检查能连上 `api.github.com`，但下载 `.dmg` 会跳转到 GitHub Release 资产域名，直连卡住（日志 `下载更新失败: timeout: connect`）。现在更新请求优先读取 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` 环境变量，macOS 无环境变量时读取系统代理设置（`scutil --proxy`），并将连接超时限制为 20 秒
+
+---
+
 ## v1.1.1 (2026-12-20)
 
 ### 改进

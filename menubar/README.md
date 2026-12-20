@@ -60,7 +60,8 @@ xattr -dr com.apple.quarantine "/Applications/JLAU校园网.app"   # 终端
 
 - 不需要手动退出旧版本；
 - 更新走应用内 HTTP 下载（不带浏览器隔离属性），不再反复要求去「隐私与安全性」点允许；
-- 从 App Translocation 运行时自动装到 `/Applications/同名.app`；无写入权限时提示失败并保留旧版本。
+- 从 App Translocation 运行时自动装到 `/Applications/同名.app`；无写入权限时提示失败并保留旧版本；
+- 更新请求走系统代理：优先 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`，macOS 无环境变量时读取系统代理（`scutil --proxy`），避免直连 GitHub Release 资产超时。
 
 ### 签名与公证（可选）
 

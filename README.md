@@ -41,9 +41,9 @@
 
 | 平台 | 文件 | 说明 |
 |------|------|------|
-| **macOS** (Apple Silicon) | `JLAU校园网-1.1.1.dmg` | 双击安装，拖入 Applications |
-| **Windows** (x64) | `JLAU校园网-1.1.1-windows-x64.exe` | 直接运行 |
-| **Linux** (x64) | `JLAU校园网-1.1.1-linux-x64.tar.gz` | 解压后运行 |
+| **macOS** (Apple Silicon) | `JLAU校园网-1.1.2.dmg` | 双击安装，拖入 Applications |
+| **Windows** (x64) | `JLAU校园网-1.1.2-windows-x64.exe` | 直接运行 |
+| **Linux** (x64) | `JLAU校园网-1.1.2-linux-x64.tar.gz` | 解压后运行 |
 
 > 💡 所有版本都包含托盘应用。如果只需要 Python 脚本，可以直接下载本仓库的 `srun_login.py` 文件。  
 > 🛰️ OpenWrt 插件不打进 Release，用仓库里的脚本在本地打包 `ipk` / `apk`，见[「路由器插件（OpenWrt）」](#-路由器插件openwrt)。
@@ -56,14 +56,14 @@
 
 #### macOS
 
-1. 下载并打开 `JLAU校园网-1.1.1.dmg`
+1. 下载并打开 `JLAU校园网-1.1.2.dmg`
 2. 将应用拖入 `Applications` 文件夹
 3. 首次打开需要在「系统设置 → 隐私与安全性」中允许
 4. 点击菜单栏图标，按照下方「配置账号」说明填写
 
 #### Windows
 
-1. 下载 `JLAU校园网-1.1.1-windows-x64.exe`
+1. 下载 `JLAU校园网-1.1.2-windows-x64.exe`
 2. 双击运行（Windows Defender 可能提示，选择「仍要运行」）
 3. 右键系统托盘图标，按照下方「配置账号」说明填写
 
@@ -71,7 +71,7 @@
 
 ```bash
 # 解压
-tar -xzf JLAU校园网-1.1.1-linux-x64.tar.gz
+tar -xzf JLAU校园网-1.1.2-linux-x64.tar.gz
 cd JLAU校园网-linux-x64
 
 # 配置账号（按照下方「配置账号」说明）
@@ -501,6 +501,7 @@ apk add --allow-untrusted /tmp/luci-app-jlau-srun_1.0.0-r1_noarch.apk
 ### 11. macOS 更新时提示旧版本正在运行 / 每次都要去「隐私与安全性」点允许？
 
 - **1.0.8 起**：菜单「检查更新」在 macOS 上会直接询问「下载并自动安装」。确认后程序会自己退出，后台脚本替换 `/Applications/JLAU校园网.app`、清理隔离属性并重新打开，不需要手动退出旧版；自动更新走的不是浏览器下载，也不会再触发 Gatekeeper「仍要打开」。
+- 自动更新走系统代理（优先环境变量，macOS 无环境变量时读取系统代理设置），不会因直连 GitHub 下载超时。
 - **首次从浏览器下载安装**（以及手动拖 DMG 覆盖安装）仍可能遇到一次 Gatekeeper 提示：未公证的 ad-hoc 签名应用每次新下载都会被隔离。彻底消除需要 Apple Developer ID 签名 + 公证，见下方「签名与公证」。
 - 手动覆盖安装前，可先点菜单「退出」再拖入 Applications。
 
