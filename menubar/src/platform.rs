@@ -194,7 +194,7 @@ fn macos_dialog(title: &str, message: &str, ask: bool) -> Option<bool> {
     let title = apple_escape(title);
     let message = apple_escape(message);
     let buttons = if ask {
-        "buttons {\"稍后\", \"前往下载\"} default button \"前往下载\""
+        "buttons {\"稍后\", \"安装更新\"} default button \"安装更新\""
     } else {
         "buttons {\"好\"} default button \"好\""
     };
@@ -204,7 +204,7 @@ fn macos_dialog(title: &str, message: &str, ask: bool) -> Option<bool> {
         return Some(false);
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    Some(!ask || text.contains("前往下载"))
+    Some(!ask || text.contains("安装更新"))
 }
 
 #[cfg(target_os = "macos")]

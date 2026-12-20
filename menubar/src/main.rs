@@ -56,6 +56,7 @@ enum UserEvent {
     Update(Box<Update>),
     Menu(String),
     UpdateChecked(Box<update::UpdateReport>),
+    UpdateInstalled(Result<String, String>),
     Devices(Result<Vec<Device>, String>),
 }
 
@@ -77,6 +78,8 @@ struct App {
     /// 已发现、比当前安装更新的版本号。
     newer_version: Option<String>,
     checking_update: bool,
+    /// 正在下载 / 准备自动更新
+    updating: bool,
     /// 自助服务「在线信息」里的设备列表
     devices: Option<Vec<Device>>,
     devices_error: Option<String>,
@@ -102,6 +105,7 @@ impl App {
             proxy,
             newer_version: None,
             checking_update: false,
+            updating: false,
             devices: None,
             devices_error: None,
             devices_attempt: None,
@@ -315,8 +319,19 @@ impl App {
             None => format!("版本 {APP_VERSION}"),
         };
         let version = MenuItem::new(version_label, false, None);
-        let update_label = if self.checking_update { "正在检查更新…" } else { "检查更新" };
-        let update = MenuItem::with_id(ID_UPDATE, update_label, !self.checking_update, None);
+        let update_label = if self.updating {
+            "正在准备更新…"
+        } else if self.checking_update {
+            "正在检查更新…"
+        } else {
+            "检查更新"
+        };
+        let update = MenuItem::with_id(
+            ID_UPDATE,
+            update_label,
+            !self.checking_update && !self.updating,
+            None,
+        );
         let _ = menu.append_items(&[&version, &update]);
 
         let _ = menu.append(&PredefinedMenuItem::separator());
@@ -342,7 +357,7 @@ impl App {
             .collect::<Vec<_>>()
             .join(",");
         let fingerprint = format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.status,
             self.detail,
             self.cfg.user,
@@ -350,6 +365,7 @@ impl App {
             self.cfg.auto_login,
             self.newer_version.as_deref().unwrap_or(""),
             self.checking_update,
+            self.updating,
             self.fetching_devices,
             devices_key,
             ifaces_key,
@@ -537,7 +553,7 @@ impl App {
     }
 
     fn check_for_update(&mut self) {
-        if self.checking_update {
+        if self.checking_update || self.updating {
             return;
         }
         self.checking_update = true;
@@ -565,6 +581,18 @@ impl App {
         let _ = platform::log_status(&report.summary);
         self.refresh(true);
         if report.newer {
+            #[cfg(target_os = "macos")]
+            if let Some(url) = report.download_url.clone() {
+                let message = format!(
+                    "{}\n是否下载并自动安装？程序会自动退出，安装完成后重新打开。",
+                    report.summary
+                );
+                if platform::confirm("JLAU 校园网", &message) {
+                    let version = report.latest.clone().unwrap_or_default();
+                    self.start_update(url, version);
+                }
+                return;
+            }
             let message = format!("{}\n是否打开下载页面？", report.summary);
             if platform::confirm("JLAU 校园网", &message)
                 && let Some(page) = report.page
@@ -575,6 +603,52 @@ impl App {
             }
         } else {
             platform::alert("JLAU 校园网", &report.summary);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_update(&mut self, url: String, version: String) {
+        if self.updating {
+            return;
+        }
+        self.updating = true;
+        self.detail = format!("正在下载更新 v{version}…");
+        let _ = platform::log_status(&self.detail);
+        self.refresh(true);
+        let proxy = self.proxy.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("jlau-update-install".into())
+            .spawn(move || {
+                let result = update::install_macos_update(&url, &version);
+                let _ = proxy.send_event(UserEvent::UpdateInstalled(result));
+            })
+        {
+            self.updating = false;
+            self.detail = format!("无法启动更新线程: {e}");
+            self.refresh(true);
+        }
+    }
+
+    fn handle_update_installed(&mut self, result: Result<String, String>) {
+        self.updating = false;
+        match result {
+            Ok(message) => {
+                self.detail = message.clone();
+                let _ = platform::log_status(&message);
+                self.refresh(true);
+                let _ = self.cmd_tx.send(Command::Quit);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                let detail = format!("自动更新失败: {e}");
+                self.detail = detail.clone();
+                let _ = platform::log_status(&detail);
+                self.refresh(true);
+                platform::alert(
+                    "JLAU 校园网",
+                    &format!("{detail}\n可点「检查更新」前往下载页面手动安装。"),
+                );
+            }
         }
     }
 }
@@ -648,6 +722,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Menu(id) => self.handle_menu(&id),
             UserEvent::UpdateChecked(report) => self.show_update(*report),
+            UserEvent::UpdateInstalled(result) => self.handle_update_installed(result),
         }
     }
 

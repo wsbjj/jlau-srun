@@ -1,3 +1,19 @@
+## v1.0.8 (2026-12-20)
+
+### 新增
+
+- **macOS 自动更新**：菜单「检查更新」发现新版本后可直接确认「安装更新」，后台下载 `.dmg`、挂载校验，由脱离进程组的脚本等待旧进程退出后替换 `/Applications` 中的应用、清理 `com.apple.quarantine` 并重新打开
+  - 不再需要手动退出旧版本；自动更新不经过浏览器下载，不会再次触发 Gatekeeper「仍要打开」
+  - 支持从 App Translocation 自动落到 `/Applications`，无写入权限时保留旧版本并提示
+- **CI 可选签名与公证**：配置 `MACOS_CERTIFICATE` 等 6 个 secrets 后，打 `v*` tag 自动用 Developer ID 签名（hardened runtime）、公证并装订 `.app` / `.dmg`，彻底消除所有用户首次打开的 Gatekeeper 提示；未配置时保持 ad-hoc 签名
+
+### 修复
+
+- macOS 手动覆盖安装 DMG 时无需先强行退出旧进程（配合自动更新；手动安装仍建议先退出）
+- LaunchAgent 模板增加 `AbandonProcessGroup`，避免更新脚本随旧进程退出被 launchd 清理
+
+---
+
 ## v1.0.7 (2026-12-20)
 
 ### 新增

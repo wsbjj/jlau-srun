@@ -23,6 +23,20 @@ STAGE="$DIR/dist/.dmg-stage"
 echo "==> 重新打包 .app"
 bash "$DIR/deploy/make_app.sh" >/dev/null
 
+if [ -n "${MACOS_NOTARY_PROFILE:-}" ]; then
+    if [ -z "${MACOS_SIGN_IDENTITY:-}" ] || [ "${MACOS_SIGN_IDENTITY}" = "-" ]; then
+        echo "配置了 MACOS_NOTARY_PROFILE 但没有 MACOS_SIGN_IDENTITY（Developer ID）" >&2
+        exit 1
+    fi
+    echo "==> 公证 .app"
+    ZIP="$DIR/dist/.notarize.zip"
+    rm -f "$ZIP"
+    /usr/bin/ditto -c -k --keepParent "$APP" "$ZIP"
+    xcrun notarytool submit "$ZIP" --keychain-profile "$MACOS_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP"
+    rm -f "$ZIP"
+fi
+
 echo "==> 准备 DMG 内容"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
@@ -47,6 +61,18 @@ hdiutil create \
 
 rm -rf "$STAGE"
 
+if [ -n "${MACOS_SIGN_IDENTITY:-}" ] && [ "${MACOS_SIGN_IDENTITY}" != "-" ]; then
+    echo "==> 签名 DMG"
+    codesign --force --sign "$MACOS_SIGN_IDENTITY" --timestamp "$DMG"
+fi
+
+if [ -n "${MACOS_NOTARY_PROFILE:-}" ]; then
+    echo "==> 公证 DMG 并装订票据"
+    xcrun notarytool submit "$DMG" --keychain-profile "$MACOS_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG"
+    spctl --assess --type open --context context:primary-signature -v "$DMG" || true
+fi
+
 echo
 echo "==> 完成: $DMG"
 echo "    大小: $(du -h "$DMG" | cut -f1)"
@@ -54,3 +80,4 @@ echo "    SHA256: $(shasum -a 256 "$DMG" | cut -d' ' -f1)"
 echo
 echo "首次打开（去掉隔离属性）:"
 echo "    xattr -dr com.apple.quarantine '/Applications/$APP_NAME.app'"
+echo "说明: 1.0.8 起应用内「检查更新」会自动下载替换并清隔离，不再需要手动退出或重新允许。"

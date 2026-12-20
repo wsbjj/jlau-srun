@@ -55,7 +55,15 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 plutil -lint "$APP/Contents/Info.plist"
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "（ad-hoc 签名失败，不影响本机运行）"
+
+SIGN_ID="${MACOS_SIGN_IDENTITY:-}"
+if [ -n "$SIGN_ID" ] && [ "$SIGN_ID" != "-" ]; then
+    echo "==> 签名（$SIGN_ID，hardened runtime）"
+    codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP"
+    codesign --verify --deep --strict --verbose=2 "$APP"
+else
+    codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "（ad-hoc 签名失败，不影响本机运行）"
+fi
 
 echo "==> 已生成: $APP"
 echo "    启动: open \"$APP\""

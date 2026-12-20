@@ -29,6 +29,7 @@
 - 📱 **在线设备** - 自助服务「在线信息」免验证码登录，列出每台设备的上线时间 / MAC / IP
 - 🖧 **多网卡** - 自动发现所有可用 IPv4 网卡，逐张检测 / 登录 / 下线；菜单里按网卡查看状态、单独操作
 - ⚡ **开机自启** - 支持系统服务自动启动
+- 🔄 **一键自动更新（macOS）** - 「检查更新」自动下载 DMG、退出旧版、替换应用并重启，无需手动退出或重授权
 - 🛰️ **路由插件** - OpenWrt 22.03/23.05（Lua）与 25.12（ucode）LuCI 插件，把登录交给常开的路由器
 
 ---
@@ -39,9 +40,9 @@
 
 | 平台 | 文件 | 说明 |
 |------|------|------|
-| **macOS** (Apple Silicon) | `JLAU校园网-1.0.7.dmg` | 双击安装，拖入 Applications |
-| **Windows** (x64) | `JLAU校园网-1.0.7-windows-x64.exe` | 直接运行 |
-| **Linux** (x64) | `JLAU校园网-1.0.7-linux-x64.tar.gz` | 解压后运行 |
+| **macOS** (Apple Silicon) | `JLAU校园网-1.0.8.dmg` | 双击安装，拖入 Applications |
+| **Windows** (x64) | `JLAU校园网-1.0.8-windows-x64.exe` | 直接运行 |
+| **Linux** (x64) | `JLAU校园网-1.0.8-linux-x64.tar.gz` | 解压后运行 |
 
 > 💡 所有版本都包含托盘应用。如果只需要 Python 脚本，可以直接下载本仓库的 `srun_login.py` 文件。  
 > 🛰️ OpenWrt 插件不打进 Release，用仓库里的脚本在本地打包 `ipk` / `apk`，见[「路由器插件（OpenWrt）」](#-路由器插件openwrt)。
@@ -54,14 +55,14 @@
 
 #### macOS
 
-1. 下载并打开 `JLAU校园网-1.0.7.dmg`
+1. 下载并打开 `JLAU校园网-1.0.8.dmg`
 2. 将应用拖入 `Applications` 文件夹
 3. 首次打开需要在「系统设置 → 隐私与安全性」中允许
 4. 点击菜单栏图标，按照下方「配置账号」说明填写
 
 #### Windows
 
-1. 下载 `JLAU校园网-1.0.7-windows-x64.exe`
+1. 下载 `JLAU校园网-1.0.8-windows-x64.exe`
 2. 双击运行（Windows Defender 可能提示，选择「仍要运行」）
 3. 右键系统托盘图标，按照下方「配置账号」说明填写
 
@@ -69,7 +70,7 @@
 
 ```bash
 # 解压
-tar -xzf JLAU校园网-1.0.7-linux-x64.tar.gz
+tar -xzf JLAU校园网-1.0.8-linux-x64.tar.gz
 cd JLAU校园网-linux-x64
 
 # 配置账号（按照下方「配置账号」说明）
@@ -476,6 +477,27 @@ apk add --allow-untrusted /tmp/luci-app-jlau-srun_1.0.0-r1_noarch.apk
 ### 10. 路由器上反复登录，把手机挤下线？
 
 守护进程默认先查 `rad_user_info`，会话还在就不重复认证，正常不会挤人。设备数配额是学校侧限制（实测同一账号可 3 条会话并发，计数按 `(账号, 内网 IP)` 不按 MAC），检测机制、原理与实测数据见 [设备数限制-检测机制](docs/设备数限制-检测机制.md)。
+
+### 11. macOS 更新时提示旧版本正在运行 / 每次都要去「隐私与安全性」点允许？
+
+- **1.0.8 起**：菜单「检查更新」在 macOS 上会直接询问「下载并自动安装」。确认后程序会自己退出，后台脚本替换 `/Applications/JLAU校园网.app`、清理隔离属性并重新打开，不需要手动退出旧版；自动更新走的不是浏览器下载，也不会再触发 Gatekeeper「仍要打开」。
+- **首次从浏览器下载安装**（以及手动拖 DMG 覆盖安装）仍可能遇到一次 Gatekeeper 提示：未公证的 ad-hoc 签名应用每次新下载都会被隔离。彻底消除需要 Apple Developer ID 签名 + 公证，见下方「签名与公证」。
+- 手动覆盖安装前，可先点菜单「退出」再拖入 Applications。
+
+### 12. 怎样让所有用户首次打开也不再弹 Gatekeeper？（签名与公证）
+
+在 GitHub 仓库 **Settings → Secrets and variables → Actions** 配置以下 secrets 后，打 `v*` tag 的 workflow 会自动用 Developer ID 签名（hardened runtime）、公证 `.app` 与 `.dmg` 并装订票据：
+
+| Secret | 说明 |
+|---|---|
+| `MACOS_CERTIFICATE` | 导出的 **Developer ID Application** 证书 `.p12` 的 base64（`base64 -i cert.p12`） |
+| `MACOS_CERTIFICATE_PASSWORD` | `.p12` 导出密码 |
+| `MACOS_KEYCHAIN_PASSWORD` | CI 临时钥匙串密码（任意字符串） |
+| `MACOS_NOTARY_APPLE_ID` | Apple ID 邮箱（用于 `notarytool`） |
+| `MACOS_NOTARY_TEAM_ID` | Apple Developer Team ID |
+| `MACOS_NOTARY_PASSWORD` | Apple ID 专用密码（App 专用密码） |
+
+未配置这些 secrets 时保持原来的 ad-hoc 签名；配置后签名/公证失败会直接让构建失败，不会静默产出坏包。
 
 ---
 

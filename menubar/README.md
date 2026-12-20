@@ -53,6 +53,18 @@ xattr -dr com.apple.quarantine "/Applications/JLAU校园网.app"   # 终端
 ```
 或右键 → 打开 → 再点"打开"。
 
+### 自动更新（macOS）
+
+菜单「检查更新」发现新版本后会询问「下载并自动安装」：后台下载 DMG、挂载并校验，然后旧进程退出，脱离进程组的脚本把新 `.app` 换到原位置、清掉 `com.apple.quarantine` 并重新 `open`。因此：
+
+- 不需要手动退出旧版本；
+- 更新走应用内 HTTP 下载（不带浏览器隔离属性），不再反复要求去「隐私与安全性」点允许；
+- 从 App Translocation 运行时自动装到 `/Applications/同名.app`；无写入权限时提示失败并保留旧版本。
+
+### 签名与公证（可选）
+
+默认 `make_app.sh` 用 ad-hoc 签名。设置 `MACOS_SIGN_IDENTITY` 后改为 Developer ID + hardened runtime 签名；设置 `MACOS_NOTARY_PROFILE`（`xcrun notarytool store-credentials` 创建）后 `make_dmg.sh` 会依次公证并 staple `.app` 与 `.dmg`。GitHub Actions 已支持通过 6 个 secrets 自动启用，清单见根目录 README「签名与公证」。
+
 ## CI（GitHub Actions）
 
 `.github/workflows/build.yml`：
@@ -92,6 +104,7 @@ git tag v1.0.0 && git push origin v1.0.0
 - `interval` 检测间隔秒数，范围 5–3600（菜单里可改）
 - `auto_login` 是否断网自动登录
 - `hmd5_mode`：`hmac`（默认）或 `concat`（个别学校变体）
+- macOS 自动更新下载的是当前平台 `.dmg` 资产，替换当前 `.app` 并保持 `/Applications` 路径不变
 - 多网卡无需额外配置：启动后自动枚举非回环 IPv4 网卡（过滤 utun/bridge/docker 等虚拟接口），每张网卡绑定 `SO_BINDTODEVICE`（Linux）/ `IP_BOUND_IF`（macOS）并绑定源 IP 后分别检测、登录、下线。门户外网探测与门户接口都走各自网卡，互不串线。HTTPS 门户回退默认路由单网卡。
 
 存密码：
