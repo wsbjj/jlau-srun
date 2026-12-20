@@ -144,6 +144,7 @@ impl App {
             .or_else(|| self.interfaces.first())
     }
 
+    #[cfg(target_os = "macos")]
     fn selected_index(&self) -> usize {
         let Some(st) = self.selected_state() else {
             return 0;
