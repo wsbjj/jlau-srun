@@ -208,8 +208,8 @@ pub fn prompt_password(title: &str, prompt: &str) -> Option<String> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn prompt_text(title: &str, prompt: &str, default: &str) -> Option<String> {
-    // zenity（GNOME）
-    match Command::new("zenity")
+    // zenity（GNOME）：能启动就以它的结果为准（取消返回 None），没装才退 kdialog
+    if let Ok(out) = Command::new("zenity")
         .args([
             "--entry",
             "--title",
@@ -221,17 +221,14 @@ pub fn prompt_text(title: &str, prompt: &str, default: &str) -> Option<String> {
         ])
         .output()
     {
-        Ok(out) => {
-            if !out.status.success() {
-                return None;
-            }
-            return Some(
-                String::from_utf8_lossy(&out.stdout)
-                    .trim_end_matches(['\r', '\n'])
-                    .to_string(),
-            );
+        if !out.status.success() {
+            return None;
         }
-        Err(_) => {}
+        return Some(
+            String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+        );
     }
     // kdialog（KDE）
     match Command::new("kdialog")
@@ -253,7 +250,7 @@ pub fn prompt_text(title: &str, prompt: &str, default: &str) -> Option<String> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn prompt_password(title: &str, prompt: &str) -> Option<String> {
-    match Command::new("zenity")
+    if let Ok(out) = Command::new("zenity")
         .args([
             "--entry",
             "--hide-text",
@@ -264,17 +261,14 @@ pub fn prompt_password(title: &str, prompt: &str) -> Option<String> {
         ])
         .output()
     {
-        Ok(out) => {
-            if !out.status.success() {
-                return None;
-            }
-            return Some(
-                String::from_utf8_lossy(&out.stdout)
-                    .trim_end_matches(['\r', '\n'])
-                    .to_string(),
-            );
+        if !out.status.success() {
+            return None;
         }
-        Err(_) => {}
+        return Some(
+            String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+        );
     }
     match Command::new("kdialog")
         .args(["--title", title, "--password", prompt])
