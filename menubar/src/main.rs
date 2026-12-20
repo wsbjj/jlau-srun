@@ -56,6 +56,7 @@ enum UserEvent {
     Update(Box<Update>),
     Menu(String),
     UpdateChecked(Box<update::UpdateReport>),
+    #[cfg(target_os = "macos")]
     UpdateInstalled(Result<String, String>),
     Devices(Result<Vec<Device>, String>),
 }
@@ -629,6 +630,7 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn handle_update_installed(&mut self, result: Result<String, String>) {
         self.updating = false;
         match result {
@@ -722,6 +724,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Menu(id) => self.handle_menu(&id),
             UserEvent::UpdateChecked(report) => self.show_update(*report),
+            #[cfg(target_os = "macos")]
             UserEvent::UpdateInstalled(result) => self.handle_update_installed(result),
         }
     }
