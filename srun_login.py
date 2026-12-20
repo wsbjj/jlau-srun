@@ -855,21 +855,70 @@ def _credentials(args, cfg) -> Tuple[str, str]:
     return user, pwd
 
 
+def _resolve_account_password(user: str, raw: str) -> str:
+    if not raw:
+        return ""
+    if raw.startswith("keychain:"):
+        return read_keychain(raw.split(":", 1)[1], user)
+    if raw in ("-", "stdin"):
+        return getpass.getpass("校园网密码: ")
+    return raw
+
+
+def interface_credentials(cfg: Dict[str, Any], iface: Optional[NetInterface],
+                          preferred_user: str = "", preferred_password: str = "") -> Tuple[str, str, bool]:
+    """返回某张网卡生效的 (user, pwd, free)。
+
+    先按网卡名、再按 IP 匹配 interface_accounts，未命中或账号留空回退全局；
+    mode=free 表示免费区域，免登录，填了账号也不使用。
+    """
+    accounts = cfg.get("interface_accounts") or {}
+    entry: Dict[str, Any] = {}
+    if isinstance(accounts, dict) and iface is not None:
+        found = accounts.get(iface.name)
+        if not isinstance(found, dict):
+            found = accounts.get(iface.ip)
+        if isinstance(found, dict):
+            entry = found
+    free = str(entry.get("mode", "") or "").lower() == "free"
+    user = str(entry.get("user", "") or "").strip() or preferred_user or str(cfg.get("user", "") or "")
+    entry_user = str(entry.get("user", "") or "").strip()
+    if preferred_password:
+        pwd = resolve_password(preferred_password, cfg)
+    else:
+        raw = str(entry.get("password", "") or "")
+        if raw:
+            pwd = _resolve_account_password(user, raw)
+        elif entry_user:
+            # 独立账号但密码留空：不回退全局密码
+            pwd = ""
+        else:
+            pwd = resolve_password("", cfg)
+    if free:
+        return user, "", True
+    return user, pwd, False
+
+
 def cmd_login(args, cfg) -> int:
-    user, pwd = _credentials(args, cfg)
-    if not user or not pwd:
-        print("缺少账号/密码：--user/--password，config.json，或环境变量 SRUN_USER/SRUN_PASS")
-        return 2
     base = SrunClient(args.portal, args.ac_id, args.timeout)
     targets = [None] if args.ip else targets_for(cfg, args.iface or "")
     multi = len(targets) > 1 or (len(targets) == 1 and targets[0] is not None)
     all_ok = True
     for target in targets:
+        prefix = f"[{target_label(target)}] " if multi else ""
+        user, pwd, free = interface_credentials(
+            cfg, target, args.user or "", args.password or "")
+        if free:
+            print(f"{prefix}免登录（免费区域），无需登录")
+            continue
+        if not user or not pwd:
+            print(f"{prefix}缺少账号/密码：--user/--password，config.json，或环境变量 SRUN_USER/SRUN_PASS")
+            all_ok = False
+            continue
         c = base.for_interface(target)
         res = c.login(user, pwd, ip=args.ip, hmd5_mode=args.hmd5_mode,
                       os_name=args.os_name, name=args.name_platform,
                       double_stack=args.double_stack, trust_online=not args.strict)
-        prefix = f"[{target_label(target)}] " if multi else ""
         print(prefix + str(res))
         if args.show_raw and res.raw:
             print(json.dumps(res.raw, ensure_ascii=False, indent=2))
@@ -895,7 +944,8 @@ def cmd_logout(args, cfg) -> int:
         ip = args.ip
         if not ip:
             ip = c.online_info().get("online_ip", "")
-        resp = c.logout(args.user or str(cfg.get("user", "") or ""), ip)
+        acct_user, _pwd, _free = interface_credentials(cfg, target, args.user or "", args.password or "")
+        resp = c.logout(acct_user or args.user or str(cfg.get("user", "") or ""), ip)
         err = str(resp.get("error", ""))
         ok = err in SUCCESS_ERRORS
         prefix = f"[{target_label(target)}] " if multi else ""
@@ -915,6 +965,8 @@ def cmd_status(args, cfg) -> int:
         c = base.for_interface(target)
         if multi:
             print(f"== {target_label(target)} ==")
+        user, _pwd, free = interface_credentials(cfg, target)
+        print(f"   账号     : {'免登录（免费区域）' if free else (user or '未配置')}")
         info = c.online_info()
         print_online(info)
         ok = internet_ok(5, target)
@@ -925,14 +977,11 @@ def cmd_status(args, cfg) -> int:
 
 
 def cmd_daemon(args, cfg) -> int:
-    user, pwd = _credentials(args, cfg)
-    if not user or not pwd:
-        print("缺少账号/密码：--user/--password，config.json，或环境变量 SRUN_USER/SRUN_PASS")
-        return 2
     interval = max(10, int(args.interval or cfg.get("interval", 60)))
     base = SrunClient(args.portal, args.ac_id, args.timeout)
     log.info("守护启动 账号=%s 门户=%s ac_id=%s 间隔=%ss hmd5=%s 网卡=%s",
-             user, base.portal, base.ac_id, interval, args.hmd5_mode,
+             args.user or cfg.get("user", "") or "按网卡配置",
+             base.portal, base.ac_id, interval, args.hmd5_mode,
              "自动发现" if not args.iface else args.iface)
     fails: Dict[str, int] = {}
     while True:
@@ -944,10 +993,19 @@ def cmd_daemon(args, cfg) -> int:
                 label = target_label(target)
                 prefix = f"[{label}] " if target is not None else ""
                 c = base.for_interface(target)
+                user, pwd, free = interface_credentials(
+                    cfg, target, args.user or "", args.password or "")
                 try:
                     if internet_ok(4, target):
                         fails[key] = 0
                         log.debug("%s网络正常", prefix)
+                    elif free:
+                        fails[key] = 0
+                        log.debug("%s免费区域免登录，但外网不通", prefix)
+                    elif not user or not pwd:
+                        fails[key] = fails.get(key, 0) + 1
+                        all_ok = False
+                        log.warning("%s断网且未配置账号/密码（免费区域可在托盘可视化配置里设为免登录）", prefix)
                     else:
                         res = c.login(user, pwd, hmd5_mode=args.hmd5_mode, trust_online=True)
                         log.info("%s检测到断网 → %s", prefix, res)

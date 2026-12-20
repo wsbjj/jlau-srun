@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use crate::config::Config;
+use crate::config::{Config, EffectiveAccount};
 use crate::net::{self, Interface};
 use crate::srun::{OnlineInfo, SrunClient};
 
@@ -179,12 +179,17 @@ fn target_key(iface: Option<&Interface>) -> String {
     }
 }
 
-fn login_state(client: &SrunClient, cfg: &Config) -> InterfaceState {
+fn account_for(iface: Option<&Interface>, cfg: &Config) -> EffectiveAccount {
+    let ip = iface.map(|i| i.ip.to_string());
+    cfg.account_for(iface.map(|i| i.name.as_str()), ip.as_deref())
+}
+
+fn login_state(client: &SrunClient, cfg: &Config, acct: &EffectiveAccount) -> InterfaceState {
     let iface = client.bind_interface();
     let name = iface.map(|i| i.name.clone()).unwrap_or_else(|| "默认".into());
     let ip = iface.map(|i| i.ip.to_string()).unwrap_or_default();
-    let pwd = cfg.resolve_password().unwrap_or_default();
-    match client.login(&cfg.user, &pwd, cfg.compat_md5()) {
+    let pwd = acct.password.clone().unwrap_or_default();
+    match client.login(&acct.user, &pwd, cfg.compat_md5()) {
         Ok(outcome) if outcome.ok => {
             let info = client.online_info();
             let detail = if outcome.message.is_empty() {
@@ -215,10 +220,6 @@ fn login_state(client: &SrunClient, cfg: &Config) -> InterfaceState {
             info: None,
         },
     }
-}
-
-fn cfg_pwd(cfg: &Config) -> Option<String> {
-    cfg.resolve_password()
 }
 
 
@@ -259,20 +260,43 @@ fn check_one(
     let name = iface.map(|i| i.name.clone()).unwrap_or_else(|| "默认".into());
     let ip = iface.map(|i| i.ip.to_string()).unwrap_or_default();
     let key = target_key(iface);
+    let acct = account_for(iface, cfg);
+
+    // 免费区域（免登录）：只探测外网连通性，不发起认证；账号填了也不影响
+    if acct.free {
+        if client.internet_ok(4) {
+            let info = client.online_info();
+            return InterfaceState {
+                name,
+                ip,
+                status: Status::Online,
+                detail: "在线（免费区域，免登录）".into(),
+                info,
+            };
+        }
+        return InterfaceState {
+            name,
+            ip,
+            status: Status::Offline,
+            detail: "免费区域 · 免登录，但当前外网不通".into(),
+            info: None,
+        };
+    }
 
     if force_login {
-        if cfg.user.is_empty() || cfg_pwd(cfg).is_none() {
+        if acct.user.is_empty() || acct.password.is_none() {
             return InterfaceState {
                 name,
                 ip,
                 status: Status::Unconfigured,
-                detail: "未配置账号或密码".into(),
+                detail: "未配置账号或密码（免费区域可在可视化配置里设为免登录）".into(),
                 info: None,
             };
         }
-        return login_state(client, cfg);
+        return login_state(client, cfg, &acct);
     }
 
+    // 外网本来就通（包括未认证的免费区域）：不登录，填没填账号都不影响
     if client.internet_ok(4) {
         let info = client.online_info();
         return InterfaceState {
@@ -294,19 +318,25 @@ fn check_one(
         };
     }
 
-    if cfg.auto_login && !cfg.user.is_empty() && cfg_pwd(cfg).is_some() {
-        return login_state(client, cfg);
+    if cfg.auto_login && !acct.user.is_empty() && acct.password.is_some() {
+        return login_state(client, cfg, &acct);
+    }
+
+    if acct.user.is_empty() || acct.password.is_none() {
+        return InterfaceState {
+            name,
+            ip,
+            status: Status::Unconfigured,
+            detail: "未配置账号或密码（免费区域可在可视化配置里设为免登录）".into(),
+            info: None,
+        };
     }
 
     InterfaceState {
         name,
         ip,
         status: Status::Offline,
-        detail: if cfg.user.is_empty() || cfg_pwd(cfg).is_none() {
-            "未配置账号".into()
-        } else {
-            "已断网".into()
-        },
+        detail: "已断网".into(),
         info: None,
     }
 }
@@ -339,17 +369,7 @@ fn run_cycle(cfg: &Config, held: &mut HashSet<String>, mode: CycleMode) -> Vec<I
                 states.push(state);
             }
             CycleMode::ForceLogin => {
-                if cfg.user.is_empty() || cfg_pwd(cfg).is_none() {
-                    states.push(InterfaceState {
-                        name: target.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| "默认".into()),
-                        ip: target.as_ref().map(|i| i.ip.to_string()).unwrap_or_default(),
-                        status: Status::Unconfigured,
-                        detail: "未配置账号或密码".into(),
-                        info: None,
-                    });
-                } else {
-                    states.push(login_state(&client, cfg));
-                }
+                states.push(check_one(&client, cfg, target.as_ref(), held, true));
             }
             CycleMode::ForceLoginOne(who) => {
                 let force = who == &key;
@@ -407,22 +427,12 @@ fn summarize(states: &[InterfaceState]) -> (Status, String, Option<OnlineInfo>) 
     (Status::Offline, detail, None)
 }
 
-fn configured(cfg: &Config) -> bool {
-    !cfg.user.is_empty() && cfg.resolve_password().is_some()
-}
-
-fn emit_cycle(cfg: &Config, cfg_path: &Option<PathBuf>, states: Vec<InterfaceState>, tx: &Sender<Update>) {
+fn emit_cycle(cfg_path: &Option<PathBuf>, states: Vec<InterfaceState>, tx: &Sender<Update>) {
     let (status, detail, info) = summarize(&states);
     let mut u = Update::new(status, detail);
     u.info = info;
     u.interfaces = states;
     u.config_path = cfg_path.clone();
-    if !configured(cfg) {
-        let mut u = Update::new(Status::Unconfigured, "未配置账号，见 config.json");
-        u.config_path = cfg_path.clone();
-        let _ = tx.send(u);
-        return;
-    }
     let _ = tx.send(u);
 }
 
@@ -450,17 +460,10 @@ fn run(mut cfg: Config, mut cfg_path: Option<PathBuf>, tx: Sender<Update>, rx: R
                     next_check = Instant::now() + interval;
                     continue;
                 }
-                if !configured(&cfg) {
-                    let mut u = Update::new(Status::Unconfigured, "未配置账号，见 config.json");
-                    u.config_path = cfg_path.clone();
-                    let _ = tx.send(u);
-                    next_check = Instant::now() + interval;
-                    continue;
-                }
                 held.clear();
                 let _ = tx.send(Update::new(Status::LoggingIn, "正在登录…"));
                 let states = run_cycle(&cfg, &mut held, CycleMode::ForceLogin);
-                emit_cycle(&cfg, &cfg_path, states, &tx);
+                emit_cycle(&cfg_path, states, &tx);
                 next_check = Instant::now() + interval;
                 continue;
             }
@@ -471,7 +474,7 @@ fn run(mut cfg: Config, mut cfg_path: Option<PathBuf>, tx: Sender<Update>, rx: R
                 }
                 held.remove(&ip);
                 let states = run_cycle(&cfg, &mut held, CycleMode::ForceLoginOne(ip));
-                emit_cycle(&cfg, &cfg_path, states, &tx);
+                emit_cycle(&cfg_path, states, &tx);
                 next_check = Instant::now() + interval;
                 continue;
             }
@@ -481,7 +484,7 @@ fn run(mut cfg: Config, mut cfg_path: Option<PathBuf>, tx: Sender<Update>, rx: R
                     continue;
                 }
                 let states = run_cycle(&cfg, &mut held, CycleMode::LogoutAll);
-                emit_cycle(&cfg, &cfg_path, states, &tx);
+                emit_cycle(&cfg_path, states, &tx);
                 next_check = Instant::now() + interval;
                 continue;
             }
@@ -491,7 +494,7 @@ fn run(mut cfg: Config, mut cfg_path: Option<PathBuf>, tx: Sender<Update>, rx: R
                     continue;
                 }
                 let states = run_cycle(&cfg, &mut held, CycleMode::LogoutOne(ip));
-                emit_cycle(&cfg, &cfg_path, states, &tx);
+                emit_cycle(&cfg_path, states, &tx);
                 next_check = Instant::now() + interval;
                 continue;
             }
@@ -504,16 +507,10 @@ fn run(mut cfg: Config, mut cfg_path: Option<PathBuf>, tx: Sender<Update>, rx: R
         if !reload_config(&mut cfg, &mut cfg_path, &mut client, &tx) {
             continue;
         }
-        if !configured(&cfg) {
-            let mut u = Update::new(Status::Unconfigured, "未配置账号，见 config.json");
-            u.config_path = cfg_path.clone();
-            let _ = tx.send(u);
-            continue;
-        }
 
         let _ = tx.send(Update::new(Status::Checking, "正在检测网络…"));
         let states = run_cycle(&cfg, &mut held, CycleMode::Check);
-        emit_cycle(&cfg, &cfg_path, states, &tx);
+        emit_cycle(&cfg_path, states, &tx);
     }
 }
 
@@ -548,9 +545,10 @@ mod tests {
         saved.save(&path).unwrap();
 
         assert!(reload_config(&mut cfg, &mut source, &mut client, &tx));
-        assert!(configured(&cfg));
         let update = rx.try_recv().unwrap();
-        assert_eq!(update.config.unwrap().user, "test-user");
+        let loaded = update.config.unwrap();
+        assert_eq!(loaded.user, "test-user");
+        assert_eq!(loaded.resolve_password().as_deref(), Some("test-password"));
         assert_eq!(update.config_path, Some(path));
         std::fs::remove_dir_all(dir).unwrap();
     }

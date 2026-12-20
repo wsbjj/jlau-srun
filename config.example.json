@@ -3,6 +3,7 @@
   "ac_id": "4",
   "user": "20261794",
   "password": "keychain:jlau-srun",
+  "interface_accounts": {},
   "interval": 30,
   "hmd5_mode": "hmac",
   "selfservice": "http://202.198.1.80:8800",

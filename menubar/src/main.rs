@@ -19,6 +19,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
 use jlau_srun_menubar::config::{self, Config};
+use jlau_srun_menubar::config_ui;
 use jlau_srun_menubar::format::human_bytes;
 use jlau_srun_menubar::monitor::{self, Command, InterfaceState, Status, Update};
 use jlau_srun_menubar::net;
@@ -32,6 +33,7 @@ const ID_LOGIN: &str = "login";
 const ID_CHECK: &str = "check";
 const ID_LOGOUT: &str = "logout";
 const ID_CONFIG: &str = "config";
+const ID_CONFIG_UI: &str = "config_ui";
 const ID_LOG: &str = "log";
 const ID_UPDATE: &str = "update";
 const ID_QUIT: &str = "quit";
@@ -162,10 +164,16 @@ impl App {
             .map(|st| &st.status)
             .unwrap_or(&self.status);
         let label = Self::status_label(status);
-        if self.cfg.user.is_empty() {
+        let who = match self.selected_state() {
+            Some(st) => self
+                .cfg
+                .account_user_label(Some(st.name.as_str()), Some(st.ip.as_str())),
+            None => self.cfg.account_user_label(None, None),
+        };
+        if who == "未配置" {
             label.to_string()
         } else {
-            format!("{label} · {}", self.cfg.user)
+            format!("{label} · {who}")
         }
     }
 
@@ -351,6 +359,10 @@ impl App {
         let _ = settings.append(&auto);
         let _ = menu.append(&settings);
 
+        // 可视化配置：自动发现网卡，逐张填账号 / 设为免费区域
+        let config_ui_item = MenuItem::with_id(ID_CONFIG_UI, "可视化配置…", true, None);
+        let _ = menu.append(&config_ui_item);
+
         // ---- 其他 ----
         let cfg_item = MenuItem::with_id(ID_CONFIG, "打开配置文件", true, None);
         let log_item = MenuItem::with_id(ID_LOG, "打开日志", true, None);
@@ -403,11 +415,13 @@ impl App {
             .collect::<Vec<_>>()
             .join(",");
         let selected_key = self.selected_state().map(|st| st.key()).unwrap_or_default();
+        let iface_accts_key = serde_json::to_string(&self.cfg.interface_accounts).unwrap_or_default();
         let fingerprint = format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.status,
             self.detail,
             self.cfg.user,
+            iface_accts_key,
             self.cfg.interval,
             self.cfg.auto_login,
             self.newer_version.as_deref().unwrap_or(""),
@@ -579,6 +593,27 @@ impl App {
                 let _ = self.cmd_tx.send(Command::Logout);
             }
             ID_TOGGLE_AUTO => self.toggle_auto_login(),
+            ID_CONFIG_UI => {
+                let path = self.cfg_path.clone().unwrap_or_else(Config::default_path);
+                if !path.exists() {
+                    if let Err(e) = self.cfg.save(&path) {
+                        self.detail = format!("创建配置失败: {e}");
+                        self.refresh(true);
+                        return;
+                    }
+                    self.cfg_path = Some(path.clone());
+                }
+                match config_ui::open(&path, self.cmd_tx.clone()) {
+                    Ok(()) => {
+                        self.detail = "已在浏览器打开可视化配置".into();
+                        self.refresh(true);
+                    }
+                    Err(e) => {
+                        self.detail = format!("打开可视化配置失败: {e}");
+                        self.refresh(true);
+                    }
+                }
+            }
             ID_CONFIG => {
                 let path = self.cfg_path.clone().unwrap_or_else(Config::default_path);
                 if !path.exists() {
@@ -886,6 +921,18 @@ fn cli_mode(args: &[String]) -> bool {
                 .as_ref()
                 .map(|i| format!("{} {}", i.name, i.ip_str()))
                 .unwrap_or_else(|| "默认".into());
+            let acct = match target {
+                Some(iface) => cfg.account_for(Some(&iface.name), Some(&iface.ip_str())),
+                None => cfg.account_for(None, None),
+            };
+            let acct_label = if acct.free {
+                "免费区域（免登录）".to_string()
+            } else if acct.user.is_empty() {
+                "未配置".into()
+            } else {
+                acct.user.clone()
+            };
+            println!("[{label}] 账号: {acct_label}");
             println!("[{label}] 外网: {}", if c.internet_ok(5) { "✅ 通" } else { "❌ 不通" });
             if let Some(i) = c.online_info() {
                 if i.online {
@@ -928,10 +975,6 @@ fn cli_mode(args: &[String]) -> bool {
     }
 
     if args.iter().any(|a| a == "login") {
-        let Some(pwd) = cfg.resolve_password() else {
-            eprintln!("取不到密码：config.json 的 password 为空，或钥匙串没有该条目");
-            return true;
-        };
         for target in cli_targets(&cfg) {
             let c = match &target {
                 Some(iface) => client.with_interface(iface),
@@ -941,7 +984,19 @@ fn cli_mode(args: &[String]) -> bool {
                 .as_ref()
                 .map(|i| format!("{} {}", i.name, i.ip_str()))
                 .unwrap_or_else(|| "默认".into());
-            match c.login(&cfg.user, &pwd, cfg.compat_md5()) {
+            let acct = match &target {
+                Some(iface) => cfg.account_for(Some(&iface.name), Some(&iface.ip_str())),
+                None => cfg.account_for(None, None),
+            };
+            if acct.free {
+                println!("[{label}] 免登录（免费区域），无需登录");
+                continue;
+            }
+            let Some(pwd) = acct.password.as_deref() else {
+                println!("❌ [{label}] 未配置账号或密码（免费区域可在可视化配置里设为免登录）");
+                continue;
+            };
+            match c.login(&acct.user, pwd, cfg.compat_md5()) {
                 Ok(o) if o.ok => println!("✅ [{label}] {}", o.message),
                 Ok(o) => println!("❌ [{label}] {}", o.describe()),
                 Err(e) => println!("❌ [{label}] {e}"),

@@ -89,6 +89,20 @@ fn cmd_status() -> u8 {
             None => SrunClient::new(&cfg.portal, &cfg.ac_id, 12),
         };
         println!("网卡    {}", target_label(target));
+        let acct = match target {
+            Some(iface) => cfg.account_for(Some(&iface.name), Some(&iface.ip_str())),
+            None => cfg.account_for(None, None),
+        };
+        println!(
+            "账号    {}",
+            if acct.free {
+                "免登录（免费区域）"
+            } else if acct.user.is_empty() {
+                "未配置"
+            } else {
+                &acct.user
+            }
+        );
         let net_ok = client.internet_ok(5);
         println!("外网    {}", if net_ok { "通" } else { "不通" });
 
@@ -160,14 +174,6 @@ fn cmd_devices() -> u8 {
 
 fn cmd_login() -> u8 {
     let (cfg, _) = Config::load_or_default();
-    if cfg.user.trim().is_empty() {
-        eprintln!("{NO_ACCOUNT}");
-        return 1;
-    }
-    let Some(password) = cfg.resolve_password() else {
-        eprintln!("{NO_PASSWORD}");
-        return 1;
-    };
 
     let mut all_ok = true;
     for target in &targets(&cfg) {
@@ -176,7 +182,25 @@ fn cmd_login() -> u8 {
             None => SrunClient::new(&cfg.portal, &cfg.ac_id, 12),
         };
         let label = target_label(target);
-        match client.login(&cfg.user, &password, cfg.compat_md5()) {
+        let acct = match target {
+            Some(iface) => cfg.account_for(Some(&iface.name), Some(&iface.ip_str())),
+            None => cfg.account_for(None, None),
+        };
+        if acct.free {
+            println!("[{label}] 免登录（免费区域），无需登录");
+            continue;
+        }
+        if acct.user.is_empty() {
+            all_ok = false;
+            eprintln!("[{label}] {NO_ACCOUNT}（免费区域可在可视化配置里设为免登录）");
+            continue;
+        }
+        let Some(password) = acct.password.as_deref() else {
+            all_ok = false;
+            eprintln!("[{label}] {NO_PASSWORD}");
+            continue;
+        };
+        match client.login(&acct.user, password, cfg.compat_md5()) {
             Ok(outcome) if outcome.ok => {
                 let message = if outcome.message.is_empty() {
                     "登录成功"
@@ -216,7 +240,11 @@ fn cmd_logout() -> u8 {
             None => SrunClient::new(&cfg.portal, &cfg.ac_id, 12),
         };
         let label = target_label(target);
-        match client.logout(&cfg.user) {
+        let acct = match target {
+            Some(iface) => cfg.account_for(Some(&iface.name), Some(&iface.ip_str())),
+            None => cfg.account_for(None, None),
+        };
+        match client.logout(&acct.user) {
             Ok(message) => println!("[{label}] {message}"),
             Err(e) if e == "当前不在线" => println!("[{label}] {e}"),
             Err(e) => {
