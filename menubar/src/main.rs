@@ -41,8 +41,9 @@ const ID_DEVICES_REFRESH: &str = "devices_refresh";
 const ID_SELF_SERVICE: &str = "self_service";
 const ID_INTERVAL_CUSTOM: &str = "interval_custom";
 const INTERVAL_PREFIX: &str = "interval_";
-const IFACE_LOGIN_PREFIX: &str = "iface_login:";
-const IFACE_LOGOUT_PREFIX: &str = "iface_logout:";
+const IFACE_SELECT_PREFIX: &str = "iface_select:";
+const ID_LOGIN_ALL: &str = "login_all";
+const ID_LOGOUT_ALL: &str = "logout_all";
 const PRESETS: [u64; 5] = [10, 30, 60, 120, 300];
 /// 在线设备列表的自动刷新间隔
 const DEVICES_TTL: std::time::Duration = std::time::Duration::from_secs(300);
@@ -73,6 +74,8 @@ struct App {
     info: Option<OnlineInfo>,
     /// 每张网卡的状态（多网卡分别登录）
     interfaces: Vec<InterfaceState>,
+    /// 顶部横向选择条选中的网卡 key（ip；无 IP 时为网卡名）
+    selected_iface: Option<String>,
     last_check: Option<Instant>,
     cmd_tx: Sender<Command>,
     proxy: EventLoopProxy<UserEvent>,
@@ -101,6 +104,7 @@ impl App {
             detail: "启动中…".into(),
             info: None,
             interfaces: Vec::new(),
+            selected_iface: None,
             last_check: None,
             cmd_tx,
             proxy,
@@ -115,8 +119,8 @@ impl App {
         }
     }
 
-    fn status_line(&self) -> String {
-        let label = match self.status {
+    fn status_label(status: &Status) -> &'static str {
+        match status {
             Status::Online => "在线",
             Status::LoggedIn => "已登录",
             Status::Offline => "离线",
@@ -124,7 +128,39 @@ impl App {
             Status::LoggingIn => "登录中",
             Status::Error => "异常",
             Status::Unconfigured => "未配置",
+        }
+    }
+
+    /// 当前选中的网卡；未选择时优先选在线的，再退回第一张。
+    fn selected_state(&self) -> Option<&InterfaceState> {
+        self.selected_iface
+            .as_deref()
+            .and_then(|key| self.interfaces.iter().find(|st| st.key() == key))
+            .or_else(|| {
+                self.interfaces
+                    .iter()
+                    .find(|st| matches!(st.status, Status::Online | Status::LoggedIn))
+            })
+            .or_else(|| self.interfaces.first())
+    }
+
+    fn selected_index(&self) -> usize {
+        let Some(st) = self.selected_state() else {
+            return 0;
         };
+        let key = st.key();
+        self.interfaces
+            .iter()
+            .position(|item| item.key() == key)
+            .unwrap_or(0)
+    }
+
+    fn status_line(&self) -> String {
+        let status = self
+            .selected_state()
+            .map(|st| &st.status)
+            .unwrap_or(&self.status);
+        let label = Self::status_label(status);
         if self.cfg.user.is_empty() {
             label.to_string()
         } else {
@@ -133,7 +169,11 @@ impl App {
     }
 
     fn tooltip(&self) -> String {
-        format!("JLAU 校园网 {APP_VERSION} · {}\n{}", self.status_line(), self.detail)
+        let detail = self
+            .selected_state()
+            .map(|st| st.detail.as_str())
+            .unwrap_or(self.detail.as_str());
+        format!("JLAU 校园网 {APP_VERSION} · {}\n{detail}", self.status_line())
     }
 
     /// 「在线设备」子菜单：标题带台数，每行是 IP · 上线时间 · MAC。
@@ -166,7 +206,8 @@ impl App {
         submenu
     }
 
-    /// 「网卡」子菜单：每张网卡一个子菜单，显示状态并可单独登录/下线。
+    /// 非 macOS：用「网卡」子菜单提供选中切换（macOS 用顶部横向分段控件）
+    #[cfg(not(target_os = "macos"))]
     fn build_interfaces_menu(&self) -> Submenu {
         let online = self
             .interfaces
@@ -183,46 +224,16 @@ impl App {
             let _ = submenu.append(&MenuItem::new("未发现可用网卡", false, None));
             return submenu;
         }
+        let selected = self.selected_state().map(InterfaceState::key);
         for st in &self.interfaces {
-            let item = Submenu::with_id(format!("iface:{}", st.key()), st.summary(), true);
-            let _ = item.append(&MenuItem::new(format!("   {}", st.detail), false, None));
-            if let Some(info) = &st.info
-                && info.online
-            {
-                if !info.product.is_empty() {
-                    let _ = item.append(&MenuItem::new(
-                        format!("   套餐 {}", info.product),
-                        false,
-                        None,
-                    ));
-                }
-                let _ = item.append(&MenuItem::new(
-                    format!(
-                        "   会话 {} 分钟 · ↑{} ↓{}",
-                        info.sum_seconds / 60,
-                        human_bytes(info.bytes_out),
-                        human_bytes(info.bytes_in)
-                    ),
-                    false,
-                    None,
-                ));
-            }
-            let _ = item.append(&PredefinedMenuItem::separator());
-            let key = st.key();
-            let login = MenuItem::with_id(
-                format!("{IFACE_LOGIN_PREFIX}{key}"),
-                "立即登录（此网卡）",
+            let checked = selected.as_deref() == Some(st.key().as_str());
+            let item = CheckMenuItem::with_id(
+                format!("{IFACE_SELECT_PREFIX}{}", st.key()),
+                st.summary(),
                 true,
+                checked,
                 None,
             );
-            let logout = MenuItem::with_id(
-                format!("{IFACE_LOGOUT_PREFIX}{key}"),
-                "下线（此网卡）",
-                true,
-                None,
-            );
-            let _ = item.append(&login);
-            let _ = item.append(&logout);
             let _ = submenu.append(&item);
         }
         submenu
@@ -231,10 +242,25 @@ impl App {
     fn build_menu(&self) -> Menu {
         let menu = Menu::new();
 
-        let _ = menu.append(&MenuItem::new(self.status_line(), false, None));
-        let _ = menu.append(&MenuItem::new(format!("   {}", self.detail), false, None));
+        // macOS：第 0 项占位，随后由 install_interface_selector 换成横向分段控件
+        #[cfg(target_os = "macos")]
+        if !self.interfaces.is_empty() {
+            let _ = menu.append(&MenuItem::new("网卡选择", true, None));
+            let _ = menu.append(&PredefinedMenuItem::separator());
+        }
 
-        if let Some(info) = &self.info
+        let _ = menu.append(&MenuItem::new(self.status_line(), false, None));
+        let detail = self
+            .selected_state()
+            .map(|st| st.detail.clone())
+            .unwrap_or_else(|| self.detail.clone());
+        let _ = menu.append(&MenuItem::new(format!("   {detail}"), false, None));
+
+        let info = self
+            .selected_state()
+            .and_then(|st| st.info.as_ref())
+            .or(self.info.as_ref());
+        if let Some(info) = info
             && info.online
         {
             {
@@ -261,6 +287,7 @@ impl App {
         }
 
         let _ = menu.append(&self.build_devices_menu());
+        #[cfg(not(target_os = "macos"))]
         let _ = menu.append(&self.build_interfaces_menu());
 
         let _ = menu.append(&PredefinedMenuItem::separator());
@@ -269,6 +296,23 @@ impl App {
         let check = MenuItem::with_id(ID_CHECK, "立即检测", true, None);
         let logout = MenuItem::with_id(ID_LOGOUT, "下线", true, None);
         let _ = menu.append_items(&[&login, &check, &logout]);
+
+        if self.interfaces.len() > 1 {
+            let online = self
+                .interfaces
+                .iter()
+                .filter(|s| matches!(s.status, Status::Online | Status::LoggedIn))
+                .count();
+            let batch = Submenu::with_id(
+                "all_interfaces",
+                format!("全部网卡（{online}/{} 在线）", self.interfaces.len()),
+                true,
+            );
+            let login_all = MenuItem::with_id(ID_LOGIN_ALL, "全部立即登录", true, None);
+            let logout_all = MenuItem::with_id(ID_LOGOUT_ALL, "全部下线", true, None);
+            let _ = batch.append_items(&[&login_all, &logout_all]);
+            let _ = menu.append(&batch);
+        }
 
         let _ = menu.append(&PredefinedMenuItem::separator());
 
@@ -357,8 +401,9 @@ impl App {
             .map(|s| format!("{}|{}|{:?}|{}", s.name, s.ip, s.status, s.detail))
             .collect::<Vec<_>>()
             .join(",");
+        let selected_key = self.selected_state().map(|st| st.key()).unwrap_or_default();
         let fingerprint = format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.status,
             self.detail,
             self.cfg.user,
@@ -370,6 +415,7 @@ impl App {
             self.fetching_devices,
             devices_key,
             ifaces_key,
+            selected_key,
             self.info
                 .as_ref()
                 .map(|i| format!("{}|{}|{}", i.online, i.sum_seconds, i.product))
@@ -380,11 +426,28 @@ impl App {
         }
         self.rendered = fingerprint;
 
+        let menu = self.build_menu();
+        #[cfg(target_os = "macos")]
+        if !self.interfaces.is_empty() {
+            let labels: Vec<String> = self
+                .interfaces
+                .iter()
+                .map(|st| format!("{} {}", st.name, st.short_status()))
+                .collect();
+            let selected = self.selected_index();
+            let keys: Vec<String> = self.interfaces.iter().map(InterfaceState::key).collect();
+            let proxy = self.proxy.clone();
+            platform::install_interface_selector(&menu, &labels, selected, move |idx| {
+                if let Some(key) = keys.get(idx) {
+                    let _ = proxy.send_event(UserEvent::Menu(format!("{IFACE_SELECT_PREFIX}{key}")));
+                }
+            });
+        }
         let Some(tray) = &self.tray else { return };
         let _ = tray.set_icon(None);
         tray.set_title(Some(BADGE));
         let _ = tray.set_tooltip(Some(self.tooltip()));
-        tray.set_menu(Some(Box::new(self.build_menu())));
+        tray.set_menu(Some(Box::new(menu)));
     }
 
     /// 查一次自助服务「在线信息」。`force=false` 时按 TTL 限流。
@@ -472,12 +535,11 @@ impl App {
     }
 
     fn handle_menu(&mut self, id: &str) {
-        if let Some(key) = id.strip_prefix(IFACE_LOGIN_PREFIX) {
-            let _ = self.cmd_tx.send(Command::LoginIface(key.to_string()));
-            return;
-        }
-        if let Some(key) = id.strip_prefix(IFACE_LOGOUT_PREFIX) {
-            let _ = self.cmd_tx.send(Command::LogoutIface(key.to_string()));
+        if let Some(key) = id.strip_prefix(IFACE_SELECT_PREFIX) {
+            if self.interfaces.iter().any(|st| st.key() == key) {
+                self.selected_iface = Some(key.to_string());
+                self.refresh(true);
+            }
             return;
         }
         if let Some(rest) = id.strip_prefix(INTERVAL_PREFIX) {
@@ -493,12 +555,26 @@ impl App {
 
         match id {
             ID_LOGIN => {
-                let _ = self.cmd_tx.send(Command::LoginNow);
+                let cmd = match self.selected_state() {
+                    Some(st) => Command::LoginIface(st.key()),
+                    None => Command::LoginNow,
+                };
+                let _ = self.cmd_tx.send(cmd);
             }
             ID_CHECK => {
                 let _ = self.cmd_tx.send(Command::CheckNow);
             }
             ID_LOGOUT => {
+                let cmd = match self.selected_state() {
+                    Some(st) => Command::LogoutIface(st.key()),
+                    None => Command::Logout,
+                };
+                let _ = self.cmd_tx.send(cmd);
+            }
+            ID_LOGIN_ALL => {
+                let _ = self.cmd_tx.send(Command::LoginNow);
+            }
+            ID_LOGOUT_ALL => {
                 let _ = self.cmd_tx.send(Command::Logout);
             }
             ID_TOGGLE_AUTO => self.toggle_auto_login(),
@@ -700,6 +776,11 @@ impl ApplicationHandler<UserEvent> for App {
                 self.detail = u.detail;
                 self.info = u.info;
                 self.interfaces = u.interfaces;
+                if let Some(selected) = &self.selected_iface
+                    && !self.interfaces.iter().any(|st| st.key() == *selected)
+                {
+                    self.selected_iface = None;
+                }
                 self.last_check = u.checked_at;
                 self.refresh(false);
                 if matches!(self.status, Status::Online | Status::LoggedIn) {

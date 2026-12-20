@@ -60,22 +60,26 @@ impl InterfaceState {
         }
     }
 
-    /// 菜单里的一行，如 `en0 · 10.7.131.216 · 在线`
-    pub fn summary(&self) -> String {
-        let status = match self.status {
+    /// 网卡状态的短标签（在线 / 离线 / 登录中 / 异常 …）
+    pub fn short_status(&self) -> &'static str {
+        match self.status {
             Status::Online | Status::LoggedIn => "在线",
             Status::Offline => "离线",
             Status::LoggingIn => "登录中",
             Status::Error => "异常",
             Status::Checking => "检测中",
             Status::Unconfigured => "未配置",
-        };
+        }
+    }
+
+    /// 菜单里的一行，如 `en0 · 10.7.131.216 · 在线`
+    pub fn summary(&self) -> String {
         let where_ = if self.ip.is_empty() {
             self.name.clone()
         } else {
             format!("{} · {}", self.name, self.ip)
         };
-        format!("{where_} · {status}")
+        format!("{where_} · {}", self.short_status())
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "jlau-srun-menubar"
-version = "1.0.8"
+version = "1.0.9"
 edition = "2024"
 
 [dependencies]
@@ -25,3 +25,9 @@ gtk = "0.18.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# macOS 顶部横向网卡选择条（NSSegmentedControl 自定义菜单项视图）
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSControl", "NSMenu", "NSMenuItem", "NSResponder", "NSSegmentedControl", "NSView"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSObject", "NSString"] }

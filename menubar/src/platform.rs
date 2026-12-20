@@ -404,3 +404,128 @@ pub fn credential_save(service: &str, account: &str, password: &str) -> Result<(
     let _ = (service, account, password);
     Err("Windows 端暂不支持写入系统凭据，请把密码写进 config.json 或用环境变量 SRUN_PASS".into())
 }
+
+// ---------------------------------------------------------------------------
+// macOS 顶部横向网卡选择条
+// ---------------------------------------------------------------------------
+/// 把菜单第 0 项替换成横向的 NSSegmentedControl；点击切换后回调索引。
+/// 非 macOS 平台为空实现（用「网卡」子菜单选择）。
+#[cfg(target_os = "macos")]
+pub fn install_interface_selector(
+    menu: &muda::Menu,
+    labels: &[String],
+    selected: usize,
+    on_select: impl Fn(usize) + 'static,
+) {
+    interface_selector::install(menu, labels, selected, on_select);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_interface_selector(
+    _menu: &muda::Menu,
+    _labels: &[String],
+    _selected: usize,
+    _on_select: impl Fn(usize) + 'static,
+) {
+}
+
+#[cfg(target_os = "macos")]
+mod interface_selector {
+    use std::cell::RefCell;
+
+    use muda::ContextMenu;
+    use objc2::rc::Retained;
+    use objc2::runtime::NSObject;
+    use objc2::{DeclaredClass, MainThreadOnly, define_class, msg_send};
+    use objc2_app_kit::{NSSegmentSwitchTracking, NSSegmentedControl};
+    use objc2_foundation::{MainThreadMarker, NSPoint, NSString};
+
+    type SelectCallback = Box<dyn Fn(usize)>;
+
+    struct SelectorIvars {
+        callback: RefCell<Option<SelectCallback>>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = SelectorIvars]
+        struct SelectorTarget;
+
+        impl SelectorTarget {
+            #[unsafe(method(segmentChanged:))]
+            fn segment_changed(&self, sender: Option<&NSSegmentedControl>) {
+                let Some(sender) = sender else { return };
+                let index = sender.selectedSegment();
+                if index < 0 {
+                    return;
+                }
+                if let Some(item) = sender.enclosingMenuItem()
+                    && let Some(menu) = unsafe { item.menu() }
+                {
+                    menu.cancelTracking();
+                }
+                if let Some(callback) = self.ivars().callback.borrow().as_ref() {
+                    callback(index as usize);
+                }
+            }
+        }
+    );
+
+    thread_local! {
+        static ACTIVE_TARGET: RefCell<Option<Retained<SelectorTarget>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn install(
+        menu: &muda::Menu,
+        labels: &[String],
+        selected: usize,
+        on_select: impl Fn(usize) + 'static,
+    ) {
+        if labels.is_empty() {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+
+        let width = (labels.len() as f64 * 96.0).max(248.0);
+        let height = 30.0;
+        let frame = objc2_foundation::NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            objc2_foundation::NSSize::new(width, height),
+        );
+        let control = NSSegmentedControl::initWithFrame(NSSegmentedControl::alloc(mtm), frame);
+        control.setSegmentCount(labels.len() as isize);
+        control.setTrackingMode(NSSegmentSwitchTracking::SelectOne);
+        for (idx, label) in labels.iter().enumerate() {
+            control.setLabel_forSegment(&NSString::from_str(label), idx as isize);
+        }
+        let picked = selected.min(labels.len() - 1);
+        control.setSelectedSegment(picked as isize);
+
+        let allocated = SelectorTarget::alloc(mtm).set_ivars(SelectorIvars {
+            callback: RefCell::new(Some(Box::new(on_select))),
+        });
+        let target: Retained<SelectorTarget> = unsafe { msg_send![super(allocated), init] };
+        unsafe {
+            control.setTarget(Some(&target));
+            control.setAction(Some(objc2::sel!(segmentChanged:)));
+        }
+
+        let ns_menu_ptr = menu.ns_menu();
+        if ns_menu_ptr.is_null() {
+            return;
+        }
+        // SAFETY: muda 返回的 NSMenu 指针在 menu 生命周期内有效。
+        let ns_menu: &objc2_app_kit::NSMenu = unsafe { &*ns_menu_ptr.cast() };
+        let Some(item) = ns_menu.itemAtIndex(0) else {
+            return;
+        };
+        item.setView(Some(&control));
+
+        ACTIVE_TARGET.with(|slot| {
+            *slot.borrow_mut() = Some(target);
+        });
+    }
+}
